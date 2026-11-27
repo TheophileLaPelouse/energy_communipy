@@ -859,7 +859,8 @@ class community :
         self.P_exchange.fix(0)
         
         method = kwargs.get("method", "centralized")
-        if method == "centralized" :
+        print(method)
+        if method == "centralized" or method == "heuristic" :
             method_selves = "selves"
             global_method = "centralized"
         if method == "admm" :
@@ -867,11 +868,13 @@ class community :
             init_function = "random"
             new_rho = 0.1
         new_kwargs = kwargs.copy()
-        new_kwargs["init_function"] = init_function
-        new_kwargs["rho"] = new_rho
-        new_kwargs['eps_r'] = 1e-2
-        new_kwargs['eps_s'] = 1e-2
-        del new_kwargs["plot_convergence"]
+        if method == "admm" : 
+            new_kwargs["init_function"] = init_function
+            new_kwargs["rho"] = new_rho
+            new_kwargs['eps_r'] = 1e-2
+            new_kwargs['eps_s'] = 1e-2
+        if new_kwargs.get("plot_convergence") : 
+            del new_kwargs["plot_convergence"]
         self.full_optimization(solver, method_selves, **new_kwargs)
         # self.optimize(solver, **kwargs.get("solver_options", {}))
         P_surplus = {}

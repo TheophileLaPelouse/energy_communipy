@@ -605,7 +605,10 @@ class member :
         # print(self.current_time_index)
         for d in self.devices :
             if d.__class__.__name__ == "flex" : 
-                d.memory["actual_temp"].append(pyo.value(d.Pcons[0])) 
+                if d.refus : 
+                    d.memory["actual_temp"].append(d.p_range[0][1])
+                else : 
+                    d.memory["actual_temp"].append(pyo.value(d.Pcons[0])) 
                 
                 
             if d.__class__.__name__ == "white_good" :
@@ -670,6 +673,9 @@ class member :
         self.mod_member.price_sell.store_values({t: price_sell[t] for t in self.time_index})
 
         for d in self.devices :
+            if np.random.rand() < d.proba_refus : 
+                d.refus = True
+                
             if d.__class__.__name__ == "white_good" and not general_only : 
                 # print("Avant", new_params.get(d.name, {}))
                 white_goods_rolling(self.device_futur[d.name], self.total_time, self.current_time_index, d, new_params, remember=(self.current_time_index[0]%24==0), **kwargs)

@@ -6,6 +6,7 @@ def white_goods_rolling(dico, total_time, current_time_index, d, new_params, **k
     previous_to_change = False
     old_dico = dico.copy()
     
+    
     if dico.get('length', 0) > 0 : 
         to_supply = dico['to_supply']
         length = dico['length']
@@ -19,14 +20,19 @@ def white_goods_rolling(dico, total_time, current_time_index, d, new_params, **k
         
     else :
         if pyo.value(d.mod.Pcons[0]) > 0 and not kwargs.get("reset", True): 
-            length = d.cycle_length[0]
-            # print("length", length, "pcons", pyo.value(d.mod.Pcons[0]))
-            to_supply = np.zeros(total_time)
-            to_supply[0:length] = d.mod.p_range[0, 0].value
-            dico['length'] = length
-            dico['to_supply'] = to_supply
-            keep_id_0=False
-            previous_to_change=True
+            if not d.refus or d.start_pref[0] + d.time_range[0][0] == 0 : 
+                length = d.cycle_length[0]
+                # print("length", length, "pcons", pyo.value(d.mod.Pcons[0]))
+                to_supply = np.zeros(total_time)
+                to_supply[0:length] = d.mod.p_range[0, 0].value
+                dico['length'] = length
+                dico['to_supply'] = to_supply
+                keep_id_0=False
+                previous_to_change=True
+                d.refus = False
+            else : 
+                d.time_range[0][0] += 1
+                keep_id_0=True
         else : 
             keep_id_0=True
     

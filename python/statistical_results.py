@@ -44,7 +44,7 @@ if not pos.exists(plot_folder) :
 
 method = ["heuristic"]
 
-n_iteration = 10
+n_iteration = 1
 kwargs = {
     "n_range" : [5, 10],
     "n_iterations" : n_iteration,

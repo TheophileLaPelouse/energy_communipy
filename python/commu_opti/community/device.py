@@ -1,4 +1,4 @@
-from . import pyo
+from . import pyo, np
 from .constraint_functions_devices import *
 import time
 from ..data.generate_data_V2 import heating_power_model, clim_power_model
@@ -47,6 +47,9 @@ class device :
                 c += 1
             else : 
                 time+=1
+        
+        self.refus = False # For flexibility
+        self.refus_proba = kwargs.get('proba_refus', 0)
         
         # ouput definition
         mod = pyo.ConcreteModel()
@@ -105,6 +108,8 @@ class white_good(device) :
             
         To do : add another list for forbidden zone to allow discountinuous time range 
         """
+        self.generator = {"type" : "fixed_cycle", "parameters" : {"start_pref" : start_pref, "cycle_length" : cycle_length, "time_range" : time_range, "power_needed" : power_needed, "kwargs" : kwargs}}
+        
         power_range = [[power_needed[k], power_needed[k]] for k in range(len(start_pref))]
         cycle_length = [int(cycle_length[k]/kwargs.get("deltat", 1)) + 1 
                         if int(cycle_length[k]/kwargs.get("deltat", 1)) != cycle_length[k]/kwargs.get("deltat", 1) 
@@ -213,6 +218,7 @@ class white_good(device) :
         to update : 
         t_min, t_max, cycle_length, available_time, available_time_set, t_wanted, used_time
         """
+        
         
         # print(f"\n Before any update, {self.start_pref=}, {self.cycle_length=}, {self.time_range=}, {self.power_needed=}")
         
@@ -339,6 +345,8 @@ class PV(device) :
         """
          
         # One power value per hour
+        self.generator = {"type" : "PV", "parameters" : {"irradiance_profile" : irradiance_profile, "kwargs" : kwargs}}
+        
         total_time = len(irradiance_profile)
         eff = kwargs.get("eff", 0.2)
         surface = kwargs.get("surface", None)
@@ -380,10 +388,13 @@ class flex(device) :
             power_range (list): list of [min, max] power at each time step
             total_time (int): total time of the simulation
         """
+        self.generator = {"type" : "flex", "parameters" : {"power_range" : power_range, "kwargs" : kwargs}}
+        
         total_time = kwargs.get("total_time", 24)
         self.total_time = total_time
         time_use = [[k, k+1] for k in range(total_time)]
         time_range = [[0, 0] for k in range(total_time)]
+        self.refus_counter = 0
         if kwargs.get("heating_params") :
             self.heating_params = kwargs.get("heating_params")
         super().__init__(power_range, time_use, time_range, **kwargs)
@@ -408,6 +419,16 @@ class flex(device) :
         
     def update_params(self, **kwargs) :
         # print(kwargs)
+        
+        # Block of refuse flex device. For example, deciding if the heating should be turned to max can be decided every 6 hours.
+        self.refus_counter += 1
+        if self.refus_counter*deltat > kwargs.get("refus_duration", 6) and np.random.rand() < self.refus_proba :
+            self.refus = True
+            self.refus_counter = 0
+        elif self.refus_counter*deltat > kwargs.get("refus_duration", 6) :
+            self.refus_counter = 0
+            self.refus = False
+        
         
         # Either heating system or climatisation, so we need to compute new power range as in the data generation.
         if hasattr(self, "heating_params") and kwargs.get("weather") and kwargs.get("presence_profile") : 
@@ -472,6 +493,8 @@ class AoN(device) :
         """
         On or off activation with constraint on total energy consumption.For the water heater for example.
         """
+        self.generator = {"type" : "AoN", "parameters" : {"power_needed" : power_needed, "energy_needed" : energy_needed, "kwargs" : kwargs}}
+        
         total_time = kwargs.get("total_time", 24)
         self.total_time = total_time
         time_use = [[k, k+1] for k in range(total_time)]
@@ -539,6 +562,8 @@ class battery(device) :
             p_range (list or tuple): max and min power for the battery
             E_range (list or tuple): min and max energy for the battery, put None if you want it to be a variable 
         """
+        self.generator = {"type" : "battery", "parameters" : {"p_range" : p_range, "E_range" : E_range, "kwargs" : kwargs}}
+        
         total_time = kwargs.get("total_time", 24)
         self.total_time = total_time
         t_use = [[k, k+1] for k in range(total_time)]
@@ -601,6 +626,7 @@ class EV(device) :
             E_min (list): list of minimum energies for the EV before depart
             E_end (list): list of final energies for the EV after coming back from the trip.
         """
+        self.generator = {"type" : "EV", "parameters" : {"p_range" : p_range, "E_range" : E_range, "time_home" : time_home, "E0s" : E0s, "E_min" : E_min, "E_end" : E_end, "kwargs" : kwargs}}
         total_time = kwargs.get("total_time", 24)
         t_use = [[k, k+1] for k in range(total_time)]
         power_range = [p_range for k in range(total_time)]
