@@ -69,8 +69,6 @@ class member :
             
         self.generate_device_futur(**kwargs)
         
-        
-        self.P_exchange_repr = None # Only used for admm
         # print("START BUILDING")
         
         self.def_irradiance = kwargs.get("def_irradiance", False)
@@ -149,7 +147,6 @@ class member :
         """
         Fetch the power coming from the grid   
         """
-        method = kwargs.get("method", "centralized")
         m = self.mod_member
             
         # elif method=="admm" : 
@@ -163,12 +160,9 @@ class member :
             
         m.member_set = pyo.Set(initialize=members_id)
         m.active_members = pyo.Param(members_id, initialize={i : 1 if i in current_members_id else 0 for i in members_id}, mutable=True)
-        self.P_exchange_repr = pyo.Var(m.member_set, self.time_index, within=pyo.NonNegativeReals, initialize=0)
-        m.P_exchange_repr = self.P_exchange_repr
+        self.P_rec = pyo.Var(self.time_index, within=pyo.NonNegativeReals, initialize=0)
+        m.P_rec = self.P_rec
         m.no_self_exchange = pyo.Constraint(self.time_index, rule=no_self_exchange)
-
-        self.P_exchange = pyo.Expression(self.time_index, rule=simple_power_exchange_sum_admm)
-        m.P_exchange = self.P_exchange
         
         # print("help_surplus_admm", kwargs.get("help_surplus_admm", False))
         if kwargs.get("help_surplus_admm", False) :
@@ -214,14 +208,13 @@ class member :
             m.z2_k = z2_k
             m.u2_k = u2_k
         
-        m.sqr_pena_expr = pyo.Expression(expr=sum(((m.P_exchange_repr[i, t] - m.z_k[i, id_, t] + m.u_k[i, id_, t])/1000)**2*m.active_members[i] 
-                                                for t in self.time_index 
-                                                for i in m.member_set)
-                                                + sum(((self.P_surplus[t] - m.z2_k[id_, t] + m.u2_k[id_, t])/1000)**2 
+        m.sqr_pena_expr = pyo.Expression(expr=sum(((m.P_rec[t] - m.z_k[id_, t] + m.u_k[id_, t])/1000)**2
+                                                for t in self.time_index)
+                                                + sum(((self.P_sent[t] - m.z2_k[id_, t] + m.u2_k[id_, t])/1000)**2 
                                                         for t in self.time_index)
                                                 )
         if kwargs.get("help_surplus_admm2", False) : 
-            m.pena_exchange = pyo.Expression(expr=1e-6*sum(m.P_exchange[t]*m.P_surplus[t] for t in self.time_index))
+            m.pena_exchange = pyo.Expression(expr=1e-6*sum(m.P_rec[t]*m.P_sent[t] for t in self.time_index))
             m.obj = pyo.Objective(expr=m.obj_expr + m.rho/2*m.sqr_pena_expr + m.pena_exchange, sense=pyo.minimize)
         else : 
             m.obj = pyo.Objective(expr=m.obj_expr + m.rho/2*m.sqr_pena_expr, sense=pyo.minimize)
@@ -236,18 +229,18 @@ class member :
             self.mod_member.active_members.store_values(kwargs.get("active_members"))
         
     def init_values(self, **kwargs) :
-        self.mod_member.P_exchange_repr.set_values(kwargs.get("x_k", {}))
-        self.mod_member.P_surplus.set_values(kwargs.get("Surplus", {}))
+        self.mod_member.P_rec.set_values(kwargs.get("rec_0", {}))
+        self.mod_member.P_sent.set_values(kwargs.get("sent_0", {}))
         self.mod_member.P_self.set_values(kwargs.get("Self", {}))
         
-    def admm_repair(self, P_exchange, P_surplus, solver, **solver_options) : 
-        self.P_surplus.set_values(P_surplus)
-        self.P_exchange_repr.set_values(P_exchange)
-        self.P_surplus.fix()
-        self.P_exchange_repr.fix()
+    def admm_repair(self, P_rec, P_sent, solver, **solver_options) : 
+        self.P_sent.set_values(P_sent)
+        self.P_rec.set_values(P_rec)
+        self.P_sent.fix()
+        self.P_rec.fix()
         self.self_optimize(solver, options=solver_options)
-        self.P_surplus.unfix()
-        self.P_exchange_repr.unfix()
+        self.P_sent.unfix()
+        self.P_rec.unfix()
         
     # def update_devices(self, **kwargs) :
     #     for dev in self.devices : 
@@ -256,7 +249,7 @@ class member :
     def build_model(self, **kwargs) :
         """
         Aggregate the devices model. And define the power balance contraints. 
-        P_surplus is the power going to the grid, 
+        P_sent is the power going to the grid, 
         P_self is the power used for self consumption that is not coming from or to the grid.
         """ 
         # print("Building model for member", kwargs)
@@ -283,9 +276,9 @@ class member :
         
         # print("ADDING DEVICES DONE")
         
-        self.P_surplus = pyo.Var(self.time_index, within=pyo.NonNegativeReals, initialize=[0 for t in self.time_index])
+        self.P_sent = pyo.Var(self.time_index, within=pyo.NonNegativeReals, initialize=[0 for t in self.time_index])
         self.P_self = pyo.Var(self.time_index, within=pyo.Reals, initialize=[0 for t in self.time_index]) # Attention point de vigilance sur le signe 
-        m.P_surplus = self.P_surplus
+        m.P_sent = self.P_sent
         m.P_self = self.P_self
         
         self.fetch_P_exchange(**kwargs)
@@ -298,7 +291,7 @@ class member :
         
         if self.commu is None or kwargs.get("heuristic") == True: 
             for t in self.time_index :
-                self.P_surplus[t].fix(0)
+                self.P_sent[t].fix(0)
                 
         self.P_grid_plus = pyo.Var(self.time_index, within=pyo.NonNegativeReals, initialize=[0 for t in self.time_index])
         self.P_grid_minus = pyo.Var(self.time_index, within=pyo.NonNegativeReals, initialize=[0 for t in self.time_index])
@@ -363,11 +356,11 @@ class member :
         self.prices_args["auto"] = auto_args
         self.prices_args["confort"] = confort_args
         
-        m.obj_expr = pyo.Expression(expr=calc_eco_total(self.P_grid_plus, self.P_grid_minus, self.P_exchange, self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, m.price_buy, m.price_sell, **eco_args)*self.socio[0]
-                                     + calc_enviro(self.P_grid_plus, self.P_exchange,self.P_self, **enviro_args)*self.socio[1]
+        m.obj_expr = pyo.Expression(expr=calc_eco_total(self.P_grid_plus, self.P_grid_minus, self.P_rec, self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, m.price_buy, m.price_sell, **eco_args)*self.socio[0]
+                                     + calc_enviro(self.P_grid_plus, self.P_rec,self.P_self, **enviro_args)*self.socio[1]
                                      + calc_auto(self.P_grid_plus, self.P_grid_minus, **auto_args)*self.socio[2]
                                      + calc_confort(m.p_confort, m.t_confort, m.charge_comfort, **confort_args)*self.socio[3]
-                                     + sum(f(self.P_cons, self.P_bat, self.P_exchange, self.P_grid_plus, self.P_grid_minus) for f in functions)/self.ref_values[-1]
+                                     + sum(f(self.P_cons, self.P_bat, self.P_rec, self.P_grid_plus, self.P_grid_minus) for f in functions)/self.ref_values[-1]
                                     #  + calc_pena_pow(m.p_excess_l, m.p_excess_u, **pena_args)
                                      )
         
@@ -375,10 +368,10 @@ class member :
         
         # m.obj = pyo.Objective(expr=m.obj_expr, sense=pyo.minimize)
         
-        self.price = pyo.Expression(expr=calc_eco_total(self.P_grid_plus, self.P_grid_minus, self.P_exchange, self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, m.price_buy, m.price_sell, **eco_args))
-        self.price_operation = pyo.Expression(expr=calc_eco(self.P_grid_plus, self.P_grid_minus, self.P_exchange, m.price_buy, m.price_sell, **eco_args))
+        self.price = pyo.Expression(expr=calc_eco_total(self.P_grid_plus, self.P_grid_minus, self.P_rec, self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, m.price_buy, m.price_sell, **eco_args))
+        self.price_operation = pyo.Expression(expr=calc_eco(self.P_grid_plus, self.P_grid_minus, self.P_rec, m.price_buy, m.price_sell, **eco_args))
         self.price_invest = pyo.Expression(expr=calc_invest_cost(self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, **eco_args))
-        self.enviro = pyo.Expression(expr=calc_enviro(self.P_grid_plus, self.P_exchange,self.P_self, **enviro_args))
+        self.enviro = pyo.Expression(expr=calc_enviro(self.P_grid_plus, self.P_rec,self.P_self, **enviro_args))
         self.auto = pyo.Expression(expr=calc_auto(self.P_grid_plus, self.P_grid_minus, **auto_args))
         self.confort = pyo.Expression(expr=calc_confort(m.p_confort, m.t_confort, m.charge_comfort, **confort_args))
         
@@ -544,7 +537,7 @@ class member :
         if until is None : 
             until = self.total_time
             
-        powers_name = ["P_cons", "P_prod", "P_bat", "P_exchange", "P_surplus", "P_self", "P_grid", "P_grid_plus", "P_grid_minus", "devices"]
+        powers_name = ["P_cons", "P_prod", "P_bat", "P_rec", "P_sent", "P_self", "P_grid", "P_grid_plus", "P_grid_minus", "devices"]
         powers = {}
         if from_memory : 
             for pow in powers_name : 
@@ -558,8 +551,8 @@ class member :
                 "P_cons": [pyo.value(self.P_cons[t]) for t in range(until)],
                 "P_prod": [pyo.value(self.P_prod[t]) for t in range(until)],
                 "P_bat": [pyo.value(self.P_bat[t]) for t in range(until)],
-                "P_exchange": [pyo.value(self.P_exchange[t]) for t in range(until)],
-                "P_surplus": [pyo.value(self.P_surplus[t]) for t in range(until)],
+                "P_rec": [pyo.value(self.P_rec[t]) for t in range(until)],
+                "P_sent": [pyo.value(self.P_sent[t]) for t in range(until)],
                 "P_self": [pyo.value(self.P_self[t]) for t in range(until)], 
                 "P_grid": [pyo.value(self.P_grid_plus[t] - self.P_grid_minus[t]) for t in range(until)],
                 "P_grid_plus": [pyo.value(self.P_grid_plus[t]) for t in range(until)],
@@ -818,10 +811,10 @@ class member :
         
         price_buy = self.memory.get("price_buy", [1 for k in range(self.total_time)])
         price_sell = self.memory.get("price_sell", [-0.25 for k in range(self.total_time)])
-        price = pyo.value(calc_eco_total(pow["P_grid_plus"], pow["P_grid_minus"], pow["P_exchange"], self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, price_buy, price_sell, **eco_args))
-        price_operation = pyo.value(calc_eco(pow["P_grid_plus"], pow["P_grid_minus"], pow["P_exchange"], price_buy, price_sell, **eco_args))
+        price = pyo.value(calc_eco_total(pow["P_grid_plus"], pow["P_grid_minus"], pow["P_rec"], self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, price_buy, price_sell, **eco_args))
+        price_operation = pyo.value(calc_eco(pow["P_grid_plus"], pow["P_grid_minus"], pow["P_rec"], price_buy, price_sell, **eco_args))
         price_invest = pyo.value(calc_invest_cost(self.PV_surface, self.PV_present, self.bat_cap, self.bat_present, **eco_args))
-        enviro = pyo.value(calc_enviro(pow["P_grid_plus"], pow["P_exchange"], pow["P_self"], **enviro_args))
+        enviro = pyo.value(calc_enviro(pow["P_grid_plus"], pow["P_rec"], pow["P_self"], **enviro_args))
         auto = pyo.value(calc_auto(pow["P_grid_plus"], pow["P_grid_minus"], **auto_args))
         confort = (power_confort*confort_args.get("coef_p", 1) + t_confort*confort_args.get("coef_t", 1) + charge_comfort*confort_args.get("coef_c", 1))/confort_args.get("ref", 1)
         
@@ -845,7 +838,7 @@ class member :
     def send_heuristic_values(self) : 
         m = self.mod_member
         return ({
-            "P_surplus" : [pyo.value(m.P_grid_minus[t]) + pyo.value(m.P_surplus[t]) for t in range(self.total_time)],
+            "P_sent" : [pyo.value(m.P_grid_minus[t]) + pyo.value(m.P_sent[t]) for t in range(self.total_time)],
             "P_need" : [pyo.value(m.P_grid_plus[t]) for t in range(self.total_time)]
         })
                     
@@ -865,7 +858,6 @@ class member :
         debug_model(self.mod_member, file_path=path)
         
     def self_optimize(self, solver, **options) : 
-        # self.mod_member.P_exchange_repr.pprint()
         results = solve_model(self.mod_member, solver, **options)
         return results
     

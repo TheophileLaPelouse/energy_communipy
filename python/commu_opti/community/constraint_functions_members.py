@@ -75,18 +75,14 @@ def simple_power_exchange_sum_centralized(m, t) :  # Vérifier que ça marche qu
         mod_commu = m.parent_block()
         s = sum(mod_commu.P_exchange[k, m.id.value, t]*m.commu*mod_commu.active_members[k] for k in mod_commu.member_set)
         return s
-    
-def simple_power_exchange_sum_admm(m, t) : 
-    s = sum(m.P_exchange_repr[k, t]*m.active_members[k] for k in m.member_set)
-    return s
 
 # def 
     
 def no_self_exchange(m, t) :
-    return m.P_exchange_repr[m.id.value, t] == 0
+    return m.P_rec[m.id.value, t] == 0
 
 def surplus_or_exchange_admm(m, t) : 
-    return m.P_exchange[t]*m.P_surplus[t] == 0
+    return m.P_rec[t]*m.P_sent[t] == 0
     
 # Power balance 
 
@@ -96,19 +92,19 @@ def P_bat_con_false(mod, t) :
     return (mod.P_bat[t] == mod.P_bat_p[t] - mod.P_bat_m[t])
 
 def P_prod_constraint_false(mod, t) : 
-    return mod.P_surplus[t] + mod.P_self[t] == mod.P_prod[t] + mod.P_bat_m[t]
+    return mod.P_sent[t] + mod.P_self[t] == mod.P_prod[t] + mod.P_bat_m[t]
 
 def P_grid_constraint_false(mod, t):
-    return mod.P_grid_plus[t] - mod.P_grid_minus[t] == mod.P_cons[t] + mod.P_bat_p[t] - mod.P_exchange[t] - mod.P_self[t]
+    return mod.P_grid_plus[t] - mod.P_grid_minus[t] == mod.P_cons[t] + mod.P_bat_p[t] - mod.P_rec[t] - mod.P_self[t]
 
 def P_self_prod_con_false(mod, t) : 
     return mod.P_self[t] - mod.P_bat_m[t]
 
 def P_prod_constraint_true(mod, t) : 
-    return mod.P_surplus[t] + mod.P_self[t] == mod.P_prod[t] 
+    return mod.P_sent[t] + mod.P_self[t] == mod.P_prod[t] 
 
 def P_grid_constraint_true(mod, t):
-    return mod.P_grid_plus[t] - mod.P_grid_minus[t] == mod.P_cons[t] + mod.P_bat[t] - mod.P_exchange[t] - mod.P_self[t]
+    return mod.P_grid_plus[t] - mod.P_grid_minus[t] == mod.P_cons[t] + mod.P_bat[t] - mod.P_rec[t] - mod.P_self[t]
 
 def P_self_prod_con_true(mod, t) : 
     return mod.P_self[t]

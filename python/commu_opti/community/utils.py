@@ -242,3 +242,10 @@ def compare_indices(x, y) :
 
 def random_factor(fac) : 
     return (1 + (0.5 - np.random.rand())*fac)
+
+def reduce_p_exchange_size(P_ex, dim1, dim2, dim3) : 
+    # Translate the 3D dictionary P_ex into 2 2D dictionaries for reducing the size of the data 
+    # P_sent being the total power sent to community
+    # prop being the proportion of the power sent to each member
+    P_sent = {(i, t) : sum(P_ex[i, j, t] for j in dim2) for i in dim1 for t in dim3}
+    

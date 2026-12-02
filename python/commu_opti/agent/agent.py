@@ -8,8 +8,6 @@ class member(Agent):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.inertia = random()
-        self.value = random()*100
         self.community_members = []
         self.aggregator_jid = ""
 

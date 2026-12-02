@@ -15,34 +15,113 @@ class aggregator(Agent):
         super().__init__(*args, **kwargs)
         self.community = None
         self.community_jid = ""
-        self.members_jid = []
+        self.members_jid = {} # jid : member_id
         self.current_message = None
         
+    def init_message(self, jid, description="") : 
+        mes = Message(to=jid)
+        self.current_message[description] = mes
     
+    async def send_message(self, description="", to_community=False) : 
+        if to_community :
+            await self.send_to_community(self.current_message[description])
+        else :
+            await self.send(self.current_message[description])
+        del self.current_message[description]
         
+    async def receive_message(self, timeout=2) :
+        msg = await self.receive(timeout=timeout)
+        return msg
 
-    class Listener(CyclicBehaviour):
-        
-        def init_message(self, jid, description="") : 
-            mes = Message(to=jid)
-            self.current_message[description] = mes
+
+    async def receive_member_messages(self, type_, timeout=10) : 
+        messages = {}
+        while len(messages) < len(self.members_jid) : 
+            msg = await self.receive(timeout=timeout)
+            if not msg : 
+                break
+            if msg.sender in self.members_jid and msg.get_metadata("type") == type_ : 
+                messages[msg.sender] = msg.body
+        return messages
+    
+    async def add_to_community(self, member_jid, commu, member_id, send_message=False, message_name="") :
+        if not message_name : 
+            message_name = 'Adding member {member_id} to community'
+        if not self.current_message.get(message_name) :
+            self.init_message(member_jid, message_name)
+        mes = self.current_message.get(message_name)
+        mes.body = {'add_to_community': {'commu': commu, 'member_id': member_id}}
+        if send_message : 
+            await self.send_message(message_name)
             
-        async def send_message(self, description="") : 
-            await self.current_message[description].send()
-            del self.current_message[description]
-        
-        def add_to_community(self, member_jid, community_name, member_id):
-            mes = self.current_message.get('Adding member {member_id} to community')
-            mes.body = {'add_to_community': {'member_jid': member_jid, 'community_name': community_name, 'member_id': member_id}}
+    async def add_all_to_community(self, commu, member_id, send_message=False, message_name="") :
+        jid = self.community_jid
+        if not message_name : 
+            message_name = 'Adding member {member_id} to community'
+        if not self.current_message.get(message_name) :
+            self.init_message(jid, message_name)
+        mes = self.current_message.get(message_name)
+        mes.body = {'add_to_community': {'commu': commu, 'member_id': member_id}}
+        if send_message : 
+            await self.send_message(message_name, to_community=True)
+    
+    async def build_members_model(self, message_name, send_message=False, **kwargs) : 
+        jid = self.community_jid
+        if not message_name : 
+            message_name = 'Building members model for community {jid}'
+        if not self.current_message.get(message_name) :
+            self.init_message(jid, message_name)
+        mes = self.current_message.get(message_name)
+        mes.body = {'build_members_model': kwargs}
+        if send_message : 
+            await self.send_message(message_name, to_community=True)
             
+    async def request_ref_values_members(self, **kwargs) : 
+        jid = self.community_jid
+        mes = self.current_message.get('Calculating reference values for member {jid}')
+        if not mes : 
+            self.init_message(jid, 'Calculating reference values for member {jid}')
+            mes = self.current_message.get('Calculating reference values for member {jid}')
+        mes.body = {'request_ref_values_members': kwargs}
         
+        await self.send_message('Calculating reference values for member {jid}', to_community=True)
+        answers = await self.receive_member_messages("ref_values", timeout=10)
         
-        async def request_member_data(self):
-            message = Message(
-                to=f"{self.agent.community_name}@conference.{self.agent.jid.domain}"
-            )
-            message.set_metadata("type", "request_data")
-            await self.send_to_community(message)
+        ref_values = [[0, 0, 0, 0] for k in range(len(self.members_jid))]
+        for jid, ref_values in answers.items() :
+            id_ = self.members_jid[jid]
+            ref_values[id_] = json.loads(ref_values)
+            ref_values[id_] = [float(x) for x in ref_values[id_]]
+        
+        return ref_values
+    
+    async def update_members_model(self, message_name="", send_message=False, **kwargs) : 
+        jid = self.community_jid
+        if not message_name : 
+            message_name = 'Updating members model for community {jid}'
+        mes = self.current_message.get(message_name)
+        if not mes : 
+            self.init_message(jid, message_name)
+            mes = self.current_message.get(message_name)
+        mes.set_metadata("type", "update_member_model")
+        mes.body = {"update_member_model" : kwargs}
+        
+        if send_message :
+            await self.send_message(message_name, to_community=True)
+            
+    async def init_members(self, x_0, Surplus, message_name="", send_message=False) :
+        jid = self.community_jid
+        if not message_name : 
+            message_name = 'Initializing members for community {jid}'
+        mes = self.current_message.get(message_name)
+        if not mes : 
+            self.init_message(jid, message_name)
+            mes = self.current_message.get(message_name)
+        mes.body = {"init_member" : {"x_0": x_0, "Surplus": Surplus}}
+        
+    
+    
+    class Listener(CyclicBehaviour):        
 
         async def on_start(self):
             self.agent.community_jid = (

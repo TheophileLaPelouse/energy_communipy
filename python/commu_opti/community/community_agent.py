@@ -24,8 +24,8 @@ class community :
         
         self.mod = pyo.ConcreteModel()
         self.P_exchange = None
-        self.U_exchange = None # For ADMM
-        self.U_surplus = None # For ADMM
+        self.U_rec = None # For ADMM
+        self.U_sent = None # For ADMM
         self.members = members
         self.members_id = [k for k in range(len(members))]
         self.current_members_id = [k for k in range(len(members))]
@@ -100,13 +100,9 @@ class community :
             
         if method == "admm" :
             # print("BONJOUR")
-            for k in self.members_id :
-                member = self.members[k]
-                
-                await self.agent.add_to_community(member["jid"], commu, k)
-                # member.ref_values = self.ref_values
-                # print("model kwargs : ", kwargs)
-                await self.agent.build_member_model(member["jid"], **kwargs)
+            message_name = "Building members model for community"
+            await self.agent.add_all_to_community(commu, self.members_id, message_name=message_name)
+            await self.agent.build_members_model(message_name, send_message=True, **kwargs)
             print("MEMBER MODELS BUILT")
             self.build_admm(**kwargs)
     
@@ -128,11 +124,11 @@ class community :
         else : 
             self.mod.active_members_obj.store_values({i : 1 if i in self.current_members_id else 0 for i in self.members_id})
     
-    def update_devices(self, **kwargs) :
-        for k in self.current_members_id : 
-            self.members[k].update_devices(**kwargs)
+    # def update_devices(self, **kwargs) :
+    #     for k in self.current_members_id : 
+    #         self.members[k].update_devices(**kwargs) vestige du passé je crois 
             
-    def calc_ref_values(self, **kwargs) :
+    async def calc_ref_values(self, **kwargs) :
         """
         Calculate some default values to get reference values for normalization of the different criteria in a decentralized way,
         Could also be used in a more general way for centralized as anyway this basic case removes the exchanges.
@@ -140,13 +136,11 @@ class community :
         # print("Premier passage")
         ref_values = [0, 0, 0, 0]
         
+        ref_member_values = await self.agent.request_ref_values_members(self.members_id, **kwargs, from_community=True)
+        
         for i in self.members_id :
-            member_args = {}
-            member_args.update(kwargs)
-            # print()
-            self.members[i].calc_ref_values(**member_args, from_community=True)
             # print(f"Member {i} ref values : ", self.members[i].ref_values)
-            for k in range(4) : ref_values[k] += self.members[i].ref_values[k]
+            for k in range(4) : ref_values[k] += ref_member_values[i][k]
             
         self.ref_values = ref_values
         for k in range(len(self.ref_values)) :
@@ -158,18 +152,15 @@ class community :
             if self.ref_values[k] == 0 and k == 3 : 
                 self.ref_values[k] = 1 # Confort is not studied in this case 
         
-        for i in self.members_id :
-            self.members[i].unfix_device_values()
-        
         return 
     
-    def create_agent(self) : 
-        # Create just the agent for the community and link the members
-        return 
+    # def create_agent(self) : 
+    #     # Create just the agent for the community and link the members
+    #     return 
     
-    def create_agents(self) : 
-        # Agents for all member at the time
-        return
+    # def create_agents(self) : 
+    #     # Agents for all member at the time
+    #     return
     
     def add_member(self, member) : 
         # For later because not as useful.
@@ -231,43 +222,48 @@ class community :
         # We want to have as global variables the power exchanges between members. Surplus here is the power sent to the community by the members.
         members_id = self.current_members_id
         # U is the dual variable for the power exchanges and the surplus. 
-        if self.U_exchange is None : 
-            self.U_exchange = pyo.Param(members_id, members_id, self.time_set, initialize=0, mutable=True)
-            self.U_surplus = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
-            self.mod.U_exchange = self.U_exchange
-            self.mod.U_surplus = self.U_surplus
+        if self.U_rec is None : 
+            self.U_rec = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
+            self.U_sent = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
+            self.mod.U_rec = self.U_rec
+            self.mod.U_sent = self.U_sent
         
         rho = pyo.Param(initialize=1, mutable=True)
         # x at step k+1
-        x_k_1 = pyo.Param(members_id, members_id, self.time_set, initialize=0, mutable=True)
-        Surplus_k_1 = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
+        sent_k_1 = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
+        rec_k_1 = pyo.Param(self.member_set, self.time_set, initialize=0, mutable=True)
         
         self.mod.rho = rho
-        self.mod.x_k_1 = x_k_1
-        self.mod.Surplus_k_1 = Surplus_k_1
+        self.mod.sent_k_1 = sent_k_1
+        self.mod.rec_k_1 = rec_k_1
         
         if not hasattr(self.mod, "Surplus_repr") :
             # Z value in the ADMM algorithm
-            self.Surplus_repr = pyo.Var(self.member_set, self.time_set, within=pyo.NonNegativeReals, initialize=0)
-            self.mod.Surplus_repr =  self.Surplus_repr
+            self.rec_repr = pyo.Var(self.member_set, self.time_set, within=pyo.NonNegativeReals, initialize=0)
+            self.sent_repr = pyo.Var(self.member_set, self.time_set, within=pyo.NonNegativeReals, initialize=0)
+            self.mod.rec_repr =  self.rec_repr
+            self.mod.sent_repr =  self.sent_repr
         
 
-        if hasattr(self.mod, "surplus_only") :
+        if hasattr(self.mod, "sent_only") :
             del self.mod.surplus_only
-        self.mod.surplus_only = pyo.Constraint(self.time_set, self.member_set, rule=surplus_only_admm)
+        self.mod.sent_only = pyo.Constraint(self.time_set, self.member_set, rule=sent_only_admm)
         
+        if hasattr(self.mod, "rec_only") :
+            del self.mod.rec_only
+        self.mod.rec_only = pyo.Constraint(self.time_set, self.member_set, rule=rec_only_admm)
+
         if hasattr(self.mod, "ii_rule") :
             del self.mod.ii_rule
         self.mod.ii_rule = pyo.Constraint(self.time_set, self.member_set, rule=ii_rule_centralized)        
-
+        
         if hasattr(self.mod, "sqr_pena_expr") :
             del self.mod.sqr_pena_expr
-        self.mod.sqr_pena_expr1 = pyo.Expression(expr=sum((x_k_1[i, j, t] - self.P_exchange[i, j, t]+ self.U_exchange[i, j, t])**2*self.mod.active_members[i]*self.mod.active_members[j]  
+        self.mod.sqr_pena_expr1 = pyo.Expression(expr=sum((rec_k_1[i, t] - self.rec_repr[i, t]+ self.U_rec[i, t])**2*self.mod.active_members[i]*self.mod.active_members[j]  
                                                     for t in self.time_set 
-                                                    for i in self.mod.member_set 
-                                                    for j in self.mod.member_set)
+                                                    for i in self.mod.member_set)
                                                  )
-        self.mod.sqr_pena_expr2 = pyo.Expression(expr=sum((Surplus_k_1[i, t] - self.Surplus_repr[i, t]+ self.U_surplus[i, t])**2*self.mod.active_members_obj[i]
+        self.mod.sqr_pena_expr2 = pyo.Expression(expr=sum((sent_k_1[i, t] - self.sent_repr[i, t]+ self.U_sent[i, t])**2*self.mod.active_members_obj[i]
                                                           for t in self.time_set 
                                                           for i in self.mod.member_set)
                                                 )
@@ -281,14 +277,14 @@ class community :
     #     self.mod.x_k_1.store_values(kwargs.get("x_k_1"))
     #     self.mod.Surplus_k_1.store_values(kwargs.get("Surplus_k_1"))
     
-    def init_admm(self, init_function_, time_set, current_members_id, **kwargs) : 
+    async def init_admm(self, init_function_, time_set, current_members_id, **kwargs) : 
         power_max_random = kwargs.get("power_max_random", 1000)
         
         if init_function_ == "random" : 
             
-            x_k = kwargs.get("x_k", {(i, j, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id for j in current_members_id})
-            Surplus = kwargs.get("Surplus", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
-            z_k = kwargs.get("z_k", {(i, j, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id for j in current_members_id})
+            rec_k = kwargs.get("rec_k", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
+            sent_k = kwargs.get("sent_k", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
+            z_k = kwargs.get("z_k", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
             z2_k = kwargs.get("z2_k", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
         
         if init_function_ == "heuristic" : 
@@ -299,16 +295,14 @@ class community :
             heuristic_exchange = self.heuristic_optimization(for_initialization=True, **kwargs)
             print("WHO", active_members, active_members_obj)
             self.update_model(custom_active_id=active_members, custom_independant_id=active_members_obj)
-            for i in self.current_members_id :
-                member = self.members[i]
-                self.agent.update_member_model_admm(member["jid"], custom_active_id=active_members)
-                # member.update_model_admm(custom_active_id=active_members)
+            await self.agent.update_members_model(message_name="Init ADMM", send_message=False, custom_active_id=active_members)
             
             fac = kwargs.get("random_factor", 0.1)
-            x_k = {key : heuristic_exchange[key]*random_factor(fac) + np.random.rand()*power_max_random for key in heuristic_exchange}
-            z_k = {key : heuristic_exchange[key]*random_factor(fac) + np.random.rand()*power_max_random for key in heuristic_exchange}
             
-            Surplus = {(i, t) : sum(heuristic_exchange[i, j, t]*random_factor(fac) + np.random.rand()*power_max_random for j in current_members_id) for t in time_set for i in current_members_id}
+            rec_k = {(i, t) : sum(heuristic_exchange[j, i, t]*random_factor(fac) + np.random.rand()*power_max_random for j in current_members_id) for t in time_set for i in current_members_id}
+            z_k = {(i, t) : sum(heuristic_exchange[j, i, t]*random_factor(fac) + np.random.rand()*power_max_random for j in current_members_id) for t in time_set for i in current_members_id}
+            
+            sent_k = {(i, t) : sum(heuristic_exchange[i, j, t]*random_factor(fac) + np.random.rand()*power_max_random for j in current_members_id) for t in time_set for i in current_members_id}
             z2_k = {(i, t) : sum(heuristic_exchange[i, j, t]*random_factor(fac) + np.random.rand()*power_max_random for j in current_members_id) for t in time_set for i in current_members_id}
             
             # x_k = kwargs.get("x_k", {(i, j, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id for j in current_members_id})
@@ -316,18 +310,12 @@ class community :
             # z_k = kwargs.get("z_k", {(i, j, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id for j in current_members_id})
             # z2_k = kwargs.get("z2_k", {(i, t) : np.random.rand() * power_max_random for t in time_set for i in current_members_id})
                     
-            
-            for id_ in self.current_members_id : 
-                member = self.members[id_]
-                x_k_member = {(j, t) : x_k[j, id_, t] for j in self.current_members_id for t in time_set}
-                Surplus_member = {t : Surplus[id_, t] for t in time_set}
-                self.agent.init_values_member(member["jid"], x_k=x_k_member, Surplus=Surplus_member)
-                # member.init_values(x_k=x_k_member, Surplus=Surplus_member)
+            await self.agent.init_members(rec_k, sent_k, message_name="Init ADMM", send_message=True)
                 
-            self.mod.P_exchange.set_values(x_k)
-            self.mod.Surplus_repr.set_values(Surplus)
+            self.mod.rec_repr.set_values(z_k)
+            self.mod.sent_repr.set_values(z2_k)
             
-        return x_k, Surplus, z_k, z2_k
+        return rec_k, sent_k, z_k, z2_k
     
     
     def optimize_admm(self, solver, **kwargs) :
@@ -339,7 +327,7 @@ class community :
         tau_decr = kwargs.get("tau_decr", 1)
         
         init_function = kwargs.get("init_function", "random")
-        x_k, Surplus, z_k, z2_k = self.init_admm(init_function, self.time_set, self.current_members_id, solver=solver, **kwargs)
+        rec_k, sent_k, z_k, z2_k = self.init_admm(init_function, self.time_set, self.current_members_id, solver=solver, **kwargs)
         
         r_k = 1000000000000
         s_k = 1000000000000
@@ -367,27 +355,18 @@ class community :
         
         len1 = len(self.current_members_id)*len(self.time_set)
         len2 = len(self.time_set)
-        len3 = len(self.current_members_id)*len(self.current_members_id)*len(self.time_set)
         def dico_to_numpy(dico, array) :
             for key in dico : 
-                if len(key) == 3 :
-                    i, j, t = key
-                    indice = i*len1 + j*len2 + t
-                if len(key) == 2 : 
-                    i, t = key
-                    indice = len3 + i*len2 + t
+                i, t = key
+                indice = i*len2 + t
                 array[indice] = dico[key]
             return
                     
                     
         U_numpy = np.array([0. for i in range(len(z_k))] + [0. for i in range(len(z2_k))])
         z_k_numpy = np.array([0. for i in range(len(z_k))] + [0. for i in range(len(z2_k))])
-        x_k_1_numpy = np.array([0. for i in range(len(x_k))] + [0. for i in range(len(Surplus))])
+        x_k_1_numpy = np.array([0. for i in range(len(sent_k))] + [0. for i in range(len(rec_k))])
         z_k_1_numpy = np.array([0. for i in range(len(z_k))] + [0. for i in range(len(z2_k))])
-        
-        parallel = kwargs.get("parallel", False)
-        if parallel :
-            pool = Pool(processes=8) # 8 available on this computer
         
         print("\nStart ADMM iteration")
         t_start = time.time()
@@ -420,7 +399,7 @@ class community :
             
             # Save argmin local 
             
-            args = {"rho" : rho, "z_k" : z_k, "z2_k" : z2_k, "u_k" : self.U_exchange, "u2_k" : self.U_surplus}
+            args = {"rho" : rho, "z_k" : z_k, "z2_k" : z2_k, "u_k" : self.U_sent, "u2_k" : self.U_rec}
             member_args.update(args)
 
             # Members part
@@ -441,13 +420,12 @@ class community :
                 objs += pyo.value(member.mod_member.obj_expr)
                 penas += pyo.value(member.mod_member.rho/2*(member.mod_member.sqr_pena_expr))
                 
-                for_x_k_1 = member.P_exchange_repr.extract_values()
-                for_surplus = member.P_surplus.extract_values()
+                for_sent_k_1, for_rec_k_1 = self.agent.request_member_variables_admm()
+                
                 # print(f"member {i}, surplus: {for_surplus}, exchange: {for_x_k_1}")
                 for t in self.time_set :
-                    for j in self.current_members_id : 
-                        self.mod.x_k_1[j, i, t].set_value(for_x_k_1[(j, t)])
-                    self.mod.Surplus_k_1[i, t].set_value(for_surplus[t])
+                    self.mod.sent_k_1[i, t].set_value(for_sent_k_1[i][t])
+                    self.mod.rec_k_1[i, t].set_value(for_rec_k_1[i][t])
         
             self.mod.rho.set_value(rho)
             list_objs.append(objs)
@@ -459,18 +437,17 @@ class community :
             t_optimizer2 += time.time() - t_opti_start
 
             
-            Surplus_repr_values = self.Surplus_repr.extract_values()
-            # print("Surplus_repr_values : ", Surplus_repr_values)
-            Surplus_k_1_values = self.mod.Surplus_k_1.extract_values()
-            P_exchange_values = self.P_exchange.extract_values()
-            x_k_1_values = self.mod.x_k_1.extract_values()
+            sent_repr_values = self.sent_repr.extract_values()
+            sent_k_1_values = self.mod.sent_k_1.extract_values()
+            rec_repr_values = self.rec_repr.extract_values()
+            rec_k_1_values = self.mod.rec_k_1.extract_values()
             
             
             z_k.update(z2_k)
             dico_to_numpy(z_k, z_k_numpy)
-            x_k_1_values.update(Surplus_k_1_values)
-            dico_to_numpy(x_k_1_values, x_k_1_numpy)
-            z_k_1_values = {**P_exchange_values, **Surplus_repr_values}
+            rec_k_1_values.update(sent_k_1_values)
+            dico_to_numpy(rec_k_1_values, x_k_1_numpy)
+            z_k_1_values = {**rec_repr_values, **sent_repr_values}
             dico_to_numpy(z_k_1_values, z_k_1_numpy)
             
             # print("z_k", z_k)
@@ -487,8 +464,8 @@ class community :
 
             U_numpy = U_numpy + x_k_1_numpy - z_k_1_numpy
 
-            z_k = P_exchange_values
-            z2_k = Surplus_repr_values
+            z_k = rec_repr_values
+            z2_k = sent_repr_values
             
             # Method to update rho for better convergence
             old_rho = rho
@@ -505,8 +482,8 @@ class community :
             if rho != old_rho :
                 U_numpy = U_numpy * old_rho/rho
                 
-            self.U_exchange.store_values({(i, j, t) : U_numpy[i*len1 + j*len2 + t] for i in self.current_members_id for j in self.current_members_id for t in self.time_set})
-            self.U_surplus.store_values({(i, t) : U_numpy[len3 + i*len2 + t] for i in self.current_members_id for t in self.time_set})
+            self.U_rec.store_values({(i, t) : U_numpy[i*len2 + t] for i in self.current_members_id for t in self.time_set})
+            self.U_sent.store_values({(i, t) : U_numpy[len1 + i*len2 + t] for i in self.current_members_id for t in self.time_set})
 
             if kwargs.get("debug_admm", False) : 
                 self.debug_model()
@@ -559,7 +536,7 @@ class community :
         t_end = time.time()
         t_python = t_end - t_start - t_optimizer1 - t_optimizer2
         t_total = t_end - t_start 
-        self.results['admm'] = {"r_k" : r_k, "s_k" : s_k, "iterations" : iter, "final_z_k" : z_k, "final_U_k" : self.U_exchange, "Times" : {"python" : t_python, "optimizer" : t_optimizer1 + t_optimizer2, "local_optimizer" : t_optimizer1, "global_optimizer" : t_optimizer2, "total" : t_total}}
+        self.results['admm'] = {"r_k" : r_k, "s_k" : s_k, "iterations" : iter, "final_z_k" : z_k, "final_exchanges" : self.P_exchange.extract_values(), "Times" : {"python" : t_python, "optimizer" : t_optimizer1 + t_optimizer2, "local_optimizer" : t_optimizer1, "global_optimizer" : t_optimizer2, "total" : t_total}}
         return not(r_k > eps_r or s_k > eps_s)
     
     def calc_gains(self, solver, **options) :

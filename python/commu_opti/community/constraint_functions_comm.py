@@ -50,7 +50,12 @@ def t_confort_expr(m) :
 
 # ADMM constraints
 
-def surplus_only_admm(m, t, i) :
+def sent_only_admm(m, t, i) :
     S = sum(m.P_exchange[i, j, t]*m.active_members[j]*m.active_members[i] for j in m.member_set)
     # S = what i send to others 
-    return S == m.Surplus_repr[i, t]*m.active_members[i]
+    return S == m.sent_repr[i, t]*m.active_members[i]
+
+def rec_only_admm(m, t, i) :
+    R = sum(m.P_exchange[j, i, t]*m.active_members[j]*m.active_members[i] for j in m.member_set)
+    # R = what i receive from others 
+    return R == m.rec_repr[i, t]*m.active_members[i]
