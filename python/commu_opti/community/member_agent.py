@@ -16,6 +16,7 @@ from .utils import centralized_methods
 
 class member : 
     def __init__(self, devices, socio, id_, **kwargs) :
+        # 
         method = kwargs.get("method", "centralized")   
         self.agent = None
         self.name = kwargs.get("name", f"member_{id_}")      

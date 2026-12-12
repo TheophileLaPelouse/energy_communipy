@@ -1,6 +1,7 @@
 import json
 import logging
 from typing import Any, Dict, List
+from .utils import json_loader
 
 from peak import Agent, CyclicBehaviour, JoinCommunity, Message
 from ..community.community_agent import community
@@ -85,14 +86,12 @@ class aggregator(Agent):
         mes.body = {'request_ref_values_members': kwargs}
         
         await self.send_message('Calculating reference values for member {jid}', to_community=True)
-        answers = await self.receive_member_messages("ref_values", timeout=10)
+        answers = await self.receive_member_messages("ref_values", timeout=60)
         
         ref_values = [[0, 0, 0, 0] for k in range(len(self.members_jid))]
         for jid, ref_values in answers.items() :
             id_ = self.members_jid[jid]
-            ref_values[id_] = json.loads(ref_values)
-            ref_values[id_] = [float(x) for x in ref_values[id_]]
-        
+            ref_values[id_] = json_loader(ref_values)
         return ref_values
     
     async def update_members_model(self, message_name="", send_message=False, **kwargs) : 
@@ -103,7 +102,6 @@ class aggregator(Agent):
         if not mes : 
             self.init_message(jid, message_name)
             mes = self.current_message.get(message_name)
-        mes.set_metadata("type", "update_member_model")
         mes.body = {"update_member_model" : kwargs}
         
         if send_message :
@@ -119,7 +117,34 @@ class aggregator(Agent):
             mes = self.current_message.get(message_name)
         mes.body = {"init_member" : {"x_0": x_0, "Surplus": Surplus}}
         
-    
+        if send_message :
+            await self.send_message(message_name, to_community=True)
+            
+    async def request_member_optimization(self, solver, solver_options, message_name="", send_message=False) :
+        jid = self.community_jid
+        if not message_name : 
+            message_name = 'Requesting member optimization for community {jid}'
+        mes = self.current_message.get(message_name)
+        if not mes : 
+            self.init_message(jid, message_name)
+            mes = self.current_message.get(message_name)
+        mes.body = {"request_member_optimization" : {"solver" : solver, "solver_options" : solver_options}}
+        
+        if send_message :
+            await self.send_message(message_name, to_community=True)
+        
+    async def admm_step(self, member_args, solver, solver_options) : 
+        await self.update_members_model(message_name="admm_step", **member_args, send_message=False)
+        await self.request_member_optimization(solver, solver_options, message_name="admm_step", send_message=True)
+        results_members = await self.receive_member_messages("optimization_result", timeout=60)
+        results = {"rec" : {}, "sent" : {}, "obj" : 0, "pena" : 0}
+        for jid, result in results_members.items() :
+            id_ = self.members_jid[jid]
+            results["rec"][id_] = json_loader(result)["rec"]
+            results["sent"][id_] = json_loader(result)["sent"]
+            results["obj"][id_] += float(json_loader(result)["obj"])
+            results["pena"][id_] += float(json_loader(result)["pena"])
+        return results["rec"], results["sent"], results['obj'], results["pena"]
     
     class Listener(CyclicBehaviour):        
 
@@ -160,7 +185,7 @@ class aggregator(Agent):
                 return
 
             try:
-                member_data = json.loads(message.body)
+                member_data = json_loader(message.body)
             except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
                 logger.warning("Ignoring invalid JSON member data from %s", sender)
                 return

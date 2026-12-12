@@ -318,7 +318,7 @@ class community :
         return rec_k, sent_k, z_k, z2_k
     
     
-    def optimize_admm(self, solver, **kwargs) :
+    async def optimize_admm(self, solver, **kwargs) :
         
         # power_max_random = kwargs.get("power_max_random", 1000)
         rho = kwargs.get("rho", 1)
@@ -405,23 +405,10 @@ class community :
             # Members part
             penas = 0
             objs = 0
+            
+            for_sent_k_1, for_rec_k_1, objs, penas = await self.agent.admm_step(member_args, solver, solver_options)
+            
             for i in self.current_members_id :
-                member = self.members[i]
-                self.agent.update_member_model_admm(member["jid"], **member_args)
-                # member.build_model(**member_args)
-                
-                t_opti_start = time.time()
-                member.self_optimize(solver, options=solver_options)
-                t_optimizer1 += time.time() - t_opti_start
-                
-                # print("Power exchange for member ", i, " : ", [pyo.value(member.P_exchange[k]) for k in range(24)])
-                # print("Active members : ", member.mod_member.active_members.extract_values())
-                
-                objs += pyo.value(member.mod_member.obj_expr)
-                penas += pyo.value(member.mod_member.rho/2*(member.mod_member.sqr_pena_expr))
-                
-                for_sent_k_1, for_rec_k_1 = self.agent.request_member_variables_admm()
-                
                 # print(f"member {i}, surplus: {for_surplus}, exchange: {for_x_k_1}")
                 for t in self.time_set :
                     self.mod.sent_k_1[i, t].set_value(for_sent_k_1[i][t])
