@@ -1,0 +1,34 @@
+# PEAK multi-agent system definition — energy community ADMM simulation.
+#
+# Run from python/commu_opti/agent/ (or `peak start commu_opti/agent/mas.yaml` from python/):
+#   peak start mas.yaml
+#
+# Each agent runs in its OWN process (multiprocessing) — no shared memory,
+# all coordination via XMPP (Prosody/ejabberd with a MUC `conference.` component).
+#
+# Agent files are imported as TOP-LEVEL modules by the bootloader, so they must
+# live in this directory (the yaml's parent dir is added to sys.path) and use
+# absolute `commu_opti.*` imports (see the sys.path bootstrap at the top of each file).
+#
+# Member IDs are derived from the JID localpart: member_0 -> 0, member_1 -> 1, ...
+defaults:
+    domain: localhost
+    resource: main
+    ssl: false
+    log_level: info
+    log_folder: logs
+    log_file_mode: a
+    debug_mode: false
+    port: 5222
+
+agents:
+    observer:
+        file: observer.py
+    aggregator:
+        file: aggregator.py
+    member_0:
+        file: agent_house.py
+    member_1:
+        file: agent_house.py
+    member_2:
+        file: agent_house.py

@@ -2,12 +2,19 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import os
+import sys
+
+# The PEAK bootloader imports agent files as TOP-LEVEL modules (importlib.import_module
+# on the file stem), so relative imports fail. Add the package root (python/) to sys.path
+# so `commu_opti` is importable regardless of how the file is loaded.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from peak import Agent, CyclicBehaviour, Message
 
-from ..generate_device_infos import generate_member_params
-from ..plotting.plot_functions import plot_power_curves
-from .utils import json_loader, json_safe
+from commu_opti.generate_device_infos import generate_member_params
+from commu_opti.plotting.plot_functions import plot_power_curves
+from commu_opti.agent.utils import json_loader, json_safe
 
 
 logger = logging.getLogger(__name__)
