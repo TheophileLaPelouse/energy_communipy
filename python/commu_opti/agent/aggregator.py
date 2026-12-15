@@ -8,7 +8,7 @@ from ..community.community_agent import community
 
 
 logger = logging.getLogger(__name__)
-
+game_master_jid = ""
 
 class aggregator(Agent):
     def __init__(self, *args, **kwargs):
@@ -158,43 +158,11 @@ class aggregator(Agent):
                     f"conference.{self.agent.jid.domain}",
                 )
             )
-            await self.request_member_data()
+            
 
         async def run(self):
-            message = await self.receive(timeout=1)
-            if not message:
-                await self.request_member_data()
-                return
-
-            if message.get_metadata("type") != "data":
-                return
-
-            group = self.agent.communities.get(self.agent.community_jid)
-            if group is None:
-                logger.warning("Ignoring member data before joining the community")
-                return
-
-            community_senders = {str(member.direct_jid) for member in group.members}
-            sender = str(message.sender)
-            if sender not in community_senders:
-                logger.warning("Ignoring member data from non-member %s", sender)
-                return
-
-            if not isinstance(message.body, (str, bytes, bytearray)):
-                logger.warning("Ignoring non-text member data from %s", sender)
-                return
-
-            try:
-                member_data = json_loader(message.body)
-            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                logger.warning("Ignoring invalid JSON member data from %s", sender)
-                return
-
-            if not isinstance(member_data, dict):
-                logger.warning("Ignoring non-dictionary member data from %s", sender)
-                return
-
-            self.agent.add_member_data(sender, member_data)
-
+            return
+            
+            
     async def setup(self):
         self.add_behaviour(self.Listener())
