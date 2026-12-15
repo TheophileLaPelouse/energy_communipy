@@ -79,7 +79,7 @@ def simple_power_exchange_sum_centralized(m, t) :  # Vérifier que ça marche qu
 # def 
     
 def no_self_exchange(m, t) :
-    return m.P_rec[m.id.value, t] == 0
+    return m.P_rec[t] == 0
 
 def surplus_or_exchange_admm(m, t) : 
     return m.P_rec[t]*m.P_sent[t] == 0

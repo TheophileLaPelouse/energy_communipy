@@ -1,154 +1,217 @@
 import json
 import logging
-from typing import Any, Dict, List
-from .utils import json_loader
+from typing import Any, Dict, List, Optional
 
 from peak import Agent, CyclicBehaviour, JoinCommunity, Message
 from ..community.community_agent import community
+from .utils import json_loader
 
 
 logger = logging.getLogger(__name__)
-game_master_jid = ""
+
 
 class aggregator(Agent):
+    """Aggregator agent: orchestrates member agents in a community (ADMM path).
+
+    The aggregator is the controller of the community. It receives generic/global
+    information (date, location, weather, prices, community params) from an
+    observer agent (outside the community) and orchestrates the member agents
+    through the community (MUC) room.
+
+    All message I/O goes through the single main behaviour (`Listener`) which owns
+    the message queue — SPADE/PEAK agents have no `send`/`receive` themselves.
+    """
+
     def __init__(self, *args, **kwargs):
         self.community_name = kwargs.pop("community_name", "community")
         super().__init__(*args, **kwargs)
         self.community = None
         self.community_jid = ""
-        self.members_jid = {} # jid : member_id
-        self.current_message = None
-        
-    def init_message(self, jid, description="") : 
-        mes = Message(to=jid)
-        self.current_message[description] = mes
-    
-    async def send_message(self, description="", to_community=False) : 
-        if to_community :
-            await self.send_to_community(self.current_message[description])
-        else :
-            await self.send(self.current_message[description])
-        del self.current_message[description]
-        
-    async def receive_message(self, timeout=2) :
-        msg = await self.receive(timeout=timeout)
-        return msg
+        # jid (bare, str) -> member_id
+        self.members_jid: Dict[str, int] = {}
+        # member_id -> member localpart (nickname in the MUC room)
+        self.members_localpart: Dict[int, str] = {}
+        # member_id -> power information dict (filled by receive_member_information)
+        self.members_power: Dict[int, Dict] = {}
+        # member_id -> objective information dict (filled by receive_member_information)
+        self.members_obj: Dict[int, Dict] = {}
+        # The main behaviour owning the message queue
+        self._behaviour: Optional["aggregator.Listener"] = None
 
+    # ------------------------------------------------------------------ #
+    # Low-level message helpers (delegate to the main behaviour)          #
+    # ------------------------------------------------------------------ #
 
-    async def receive_member_messages(self, type_, timeout=10) : 
-        messages = {}
-        while len(messages) < len(self.members_jid) : 
+    async def send(self, msg: Message) -> None:
+        """Send a direct message (delegates to the main behaviour)."""
+        await self._behaviour.send(msg)
+
+    async def send_to_community(self, msg: Message) -> None:
+        """Send a message to the community room (delegates to the main behaviour)."""
+        await self._behaviour.send_to_community(msg)
+
+    async def receive(self, timeout: Optional[float] = None) -> Optional[Message]:
+        """Receive a message (delegates to the main behaviour)."""
+        return await self._behaviour.receive(timeout=timeout)
+
+    # ------------------------------------------------------------------ #
+    # Message construction helpers                                        #
+    # ------------------------------------------------------------------ #
+
+    def _new_message(self, to: str, body: Dict, type_: Optional[str] = None) -> Message:
+        mes = Message(to=to)
+        mes.body = json.dumps(body)
+        if type_ is not None:
+            mes.set_metadata("type", type_)
+        return mes
+
+    def _community_message(self, body: Dict, type_: Optional[str] = None) -> Message:
+        return self._new_message(self.community_jid, body, type_)
+
+    # ------------------------------------------------------------------ #
+    # Member registration                                                 #
+    # ------------------------------------------------------------------ #
+
+    def register_member(self, sender_jid: str, member_id: int) -> None:
+        """Register a member (by its bare JID) with its member id."""
+        self.members_jid[sender_jid] = member_id
+        self.members_localpart[member_id] = sender_jid.split("@")[0]
+        logger.info(f"Registered member {member_id} (jid {sender_jid})")
+
+    def _sender_key(self, msg: Message) -> str:
+        """Normalize a message sender to a bare JID string.
+
+        Community (MUC) messages have sender = room@conference.domain/nickname,
+        so we match by the resource (nickname = member localpart). Direct messages
+        have sender = bare JID.
+        """
+        if msg.sender is None:
+            return ""
+        if msg.sender.resource:
+            return msg.sender.resource
+        return str(msg.sender.bare())
+
+    # ------------------------------------------------------------------ #
+    # Receiving member messages (direct or via community)                 #
+    # ------------------------------------------------------------------ #
+
+    async def receive_member_messages(self, type_: str, timeout: float = 10) -> Dict[int, str]:
+        """Receive messages of a given type from all registered members.
+
+        Returns a dict {member_id: body} (bodies are JSON strings).
+        """
+        messages: Dict[int, str] = {}
+        while len(messages) < len(self.members_jid):
             msg = await self.receive(timeout=timeout)
-            if not msg : 
+            if not msg:
                 break
-            if msg.sender in self.members_jid and msg.get_metadata("type") == type_ : 
-                messages[msg.sender] = msg.body
+            if msg.get_metadata("type") != type_:
+                continue
+            key = self._sender_key(msg)
+            member_id = self.members_jid.get(key)
+            if member_id is None:
+                logger.warning(f"Message from unknown member: {key}")
+                continue
+            messages[member_id] = msg.body
         return messages
-    
-    async def add_to_community(self, member_jid, commu, member_id, send_message=False, message_name="") :
-        if not message_name : 
-            message_name = 'Adding member {member_id} to community'
-        if not self.current_message.get(message_name) :
-            self.init_message(member_jid, message_name)
-        mes = self.current_message.get(message_name)
-        mes.body = {'add_to_community': {'commu': commu, 'member_id': member_id}}
-        if send_message : 
-            await self.send_message(message_name)
-            
-    async def add_all_to_community(self, commu, member_id, send_message=False, message_name="") :
-        jid = self.community_jid
-        if not message_name : 
-            message_name = 'Adding member {member_id} to community'
-        if not self.current_message.get(message_name) :
-            self.init_message(jid, message_name)
-        mes = self.current_message.get(message_name)
-        mes.body = {'add_to_community': {'commu': commu, 'member_id': member_id}}
-        if send_message : 
-            await self.send_message(message_name, to_community=True)
-    
-    async def build_members_model(self, message_name, send_message=False, **kwargs) : 
-        jid = self.community_jid
-        if not message_name : 
-            message_name = 'Building members model for community {jid}'
-        if not self.current_message.get(message_name) :
-            self.init_message(jid, message_name)
-        mes = self.current_message.get(message_name)
-        mes.body = {'build_members_model': kwargs}
-        if send_message : 
-            await self.send_message(message_name, to_community=True)
-            
-    async def request_ref_values_members(self, **kwargs) : 
-        jid = self.community_jid
-        mes = self.current_message.get('Calculating reference values for member {jid}')
-        if not mes : 
-            self.init_message(jid, 'Calculating reference values for member {jid}')
-            mes = self.current_message.get('Calculating reference values for member {jid}')
-        mes.body = {'request_ref_values_members': kwargs}
-        
-        await self.send_message('Calculating reference values for member {jid}', to_community=True)
+
+    async def receive_member_information(self, privacy: int = 0, from_memory: bool = False) -> None:
+        """Request and collect power + objective information from all members.
+
+        Fills `self.members_power` and `self.members_obj` (keyed by member_id).
+        """
+        # Ask members to send their power information
+        mes = self._community_message(
+            {"request_power_information": {"privacy": privacy, "from_memory": from_memory}},
+            type_="request_power_information",
+        )
+        await self.send_to_community(mes)
+
+        powers = await self.receive_member_messages("power_information", timeout=60)
+        self.members_power = {member_id: json_loader(body) for member_id, body in powers.items()}
+
+        # Ask members to send their objective information
+        mes = self._community_message(
+            {"request_obj_information": {"from_memory": from_memory}},
+            type_="request_obj_information",
+        )
+        await self.send_to_community(mes)
+
+        objs = await self.receive_member_messages("obj_information", timeout=60)
+        self.members_obj = {member_id: json_loader(body) for member_id, body in objs.items()}
+
+    # ------------------------------------------------------------------ #
+    # ADMM orchestration (called by community_agent.py)                   #
+    # ------------------------------------------------------------------ #
+
+    async def add_all_to_community(self, commu, member_id, send_message=False, message_name="") -> None:
+        mes = self._community_message({"add_to_community": {"commu": commu, "member_id": member_id}})
+        if send_message:
+            await self.send_to_community(mes)
+
+    async def build_members_model(self, message_name, send_message=False, **kwargs) -> None:
+        mes = self._community_message({"build_members_model": kwargs})
+        if send_message:
+            await self.send_to_community(mes)
+
+    async def request_ref_values_members(self, **kwargs) -> List[List[float]]:
+        mes = self._community_message({"request_ref_values_members": kwargs}, type_="request_ref_values_members")
+        await self.send_to_community(mes)
+
         answers = await self.receive_member_messages("ref_values", timeout=60)
-        
-        ref_values = [[0, 0, 0, 0] for k in range(len(self.members_jid))]
-        for jid, ref_values in answers.items() :
-            id_ = self.members_jid[jid]
-            ref_values[id_] = json_loader(ref_values)
+
+        ref_values = [[0, 0, 0, 0] for _ in range(len(self.members_jid))]
+        for member_id, body in answers.items():
+            ref_values[member_id] = json_loader(body)
         return ref_values
-    
-    async def update_members_model(self, message_name="", send_message=False, **kwargs) : 
-        jid = self.community_jid
-        if not message_name : 
-            message_name = 'Updating members model for community {jid}'
-        mes = self.current_message.get(message_name)
-        if not mes : 
-            self.init_message(jid, message_name)
-            mes = self.current_message.get(message_name)
-        mes.body = {"update_member_model" : kwargs}
-        
-        if send_message :
-            await self.send_message(message_name, to_community=True)
-            
-    async def init_members(self, x_0, Surplus, message_name="", send_message=False) :
-        jid = self.community_jid
-        if not message_name : 
-            message_name = 'Initializing members for community {jid}'
-        mes = self.current_message.get(message_name)
-        if not mes : 
-            self.init_message(jid, message_name)
-            mes = self.current_message.get(message_name)
-        mes.body = {"init_member" : {"x_0": x_0, "Surplus": Surplus}}
-        
-        if send_message :
-            await self.send_message(message_name, to_community=True)
-            
-    async def request_member_optimization(self, solver, solver_options, message_name="", send_message=False) :
-        jid = self.community_jid
-        if not message_name : 
-            message_name = 'Requesting member optimization for community {jid}'
-        mes = self.current_message.get(message_name)
-        if not mes : 
-            self.init_message(jid, message_name)
-            mes = self.current_message.get(message_name)
-        mes.body = {"request_member_optimization" : {"solver" : solver, "solver_options" : solver_options}}
-        
-        if send_message :
-            await self.send_message(message_name, to_community=True)
-        
-    async def admm_step(self, member_args, solver, solver_options) : 
+
+    async def update_members_model(self, message_name="", send_message=False, **kwargs) -> None:
+        mes = self._community_message({"update_member_model": kwargs})
+        if send_message:
+            await self.send_to_community(mes)
+
+    async def init_members(self, x_0, Surplus, message_name="", send_message=False) -> None:
+        mes = self._community_message({"init_member": {"x_0": x_0, "Surplus": Surplus}})
+        if send_message:
+            await self.send_to_community(mes)
+
+    async def request_member_optimization(self, solver, solver_options, message_name="", send_message=False) -> None:
+        mes = self._community_message(
+            {"request_member_optimization": {"solver": solver, "solver_options": solver_options}},
+            type_="request_member_optimization",
+        )
+        if send_message:
+            await self.send_to_community(mes)
+
+    async def admm_step(self, member_args, solver, solver_options):
+        """One ADMM iteration: update member models, request optimization, collect results.
+
+        Returns (rec, sent, obj, pena) where rec/sent are dicts {member_id: {t: value}}
+        and obj/pena are floats (summed over members).
+        """
         await self.update_members_model(message_name="admm_step", **member_args, send_message=False)
         await self.request_member_optimization(solver, solver_options, message_name="admm_step", send_message=True)
+
         results_members = await self.receive_member_messages("optimization_result", timeout=60)
-        results = {"rec" : {}, "sent" : {}, "obj" : 0, "pena" : 0}
-        for jid, result in results_members.items() :
-            id_ = self.members_jid[jid]
-            results["rec"][id_] = json_loader(result)["rec"]
-            results["sent"][id_] = json_loader(result)["sent"]
-            results["obj"][id_] += float(json_loader(result)["obj"])
-            results["pena"][id_] += float(json_loader(result)["pena"])
-        return results["rec"], results["sent"], results['obj'], results["pena"]
-    
-    class Listener(CyclicBehaviour):        
+
+        results = {"rec": {}, "sent": {}, "obj": 0.0, "pena": 0.0}
+        for member_id, body in results_members.items():
+            result = json_loader(body)
+            results["rec"][member_id] = result["rec"]
+            results["sent"][member_id] = result["sent"]
+            results["obj"] += float(result["obj"])
+            results["pena"] += float(result["pena"])
+        return results["rec"], results["sent"], results["obj"], results["pena"]
+
+    # ------------------------------------------------------------------ #
+    # Main behaviour                                                      #
+    # ------------------------------------------------------------------ #
+
+    class Listener(CyclicBehaviour):
+        """Main behaviour: joins the community and handles incoming messages."""
 
         async def on_start(self):
+            self.agent._behaviour = self
             self.agent.community_jid = (
                 f"{self.agent.community_name}@conference.{self.agent.jid.domain}"
             )
@@ -158,11 +221,27 @@ class aggregator(Agent):
                     f"conference.{self.agent.jid.domain}",
                 )
             )
-            
+            logger.info(f"Aggregator joined community {self.agent.community_jid}")
 
         async def run(self):
-            return
-            
-            
+            msg = await self.receive(timeout=1)
+            if not msg:
+                return
+            body = json_loader(msg.body)
+            if not isinstance(body, dict):
+                return
+
+            # Member registration (direct message)
+            if "register" in body:
+                sender = str(msg.sender.bare())
+                member_id = body["register"].get("member_id")
+                if member_id is not None:
+                    self.agent.register_member(sender, member_id)
+                return
+
+            # Other messages are handled by the orchestrator (community_agent)
+            # via the agent methods; nothing to do here for now.
+            logger.debug(f"Aggregator received message: {body}")
+
     async def setup(self):
         self.add_behaviour(self.Listener())
