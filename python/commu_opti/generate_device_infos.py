@@ -236,10 +236,12 @@ def generate_member_params(**kwargs) :
     flag = True
     c = 0
     while flag : 
-        day_number = np.random.randint(1, 365)
-        date = dt.datetime(2025, 1, 1) + dt.timedelta(days=day_number)
+        date = kwargs.get("date")
+        if not date : 
+            day_number = np.random.randint(1, 365)
+            date = dt.datetime(2025, 1, 1) + dt.timedelta(days=day_number)
     
-        lat, lon = list_locations[np.random.randint(0, len(list_locations)-1)]
+        lat, lon = kwargs.get("location", list_locations[np.random.randint(0, len(list_locations)-1)])
         
     
         weather_forecast, irradiance_forecast = get_weather_data(date, date + dt.timedelta(days=nb_of_days), lat=lat, lon=lon, forecast=True, deltat=deltat)

@@ -1,10 +1,12 @@
+import asyncio
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 from peak import Agent, CyclicBehaviour, JoinCommunity, Message
 from ..community.community_agent import community
-from .utils import json_loader
+from .utils import json_loader, json_safe
 
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,10 @@ class aggregator(Agent):
         self.members_obj: Dict[int, Dict] = {}
         # The main behaviour owning the message queue
         self._behaviour: Optional["aggregator.Listener"] = None
+        # Generic/global info received from the observer
+        self.generic_info: Optional[Dict] = None
+        # Observer jid (bare) to send results back to
+        self.observer_jid: str = ""
 
     # ------------------------------------------------------------------ #
     # Low-level message helpers (delegate to the main behaviour)          #
@@ -145,17 +151,17 @@ class aggregator(Agent):
     # ------------------------------------------------------------------ #
 
     async def add_all_to_community(self, commu, member_id, send_message=False, message_name="") -> None:
+        # commu contains a set (member_set) which is not JSON-serializable.
+        commu = json_safe(commu)
         mes = self._community_message({"add_to_community": {"commu": commu, "member_id": member_id}})
-        if send_message:
-            await self.send_to_community(mes)
+        await self.send_to_community(mes)
 
     async def build_members_model(self, message_name, send_message=False, **kwargs) -> None:
-        mes = self._community_message({"build_members_model": kwargs})
-        if send_message:
-            await self.send_to_community(mes)
+        mes = self._community_message({"build_members_model": json_safe(kwargs)})
+        await self.send_to_community(mes)
 
     async def request_ref_values_members(self, **kwargs) -> List[List[float]]:
-        mes = self._community_message({"request_ref_values_members": kwargs}, type_="request_ref_values_members")
+        mes = self._community_message({"request_ref_values_members": json_safe(kwargs)}, type_="request_ref_values_members")
         await self.send_to_community(mes)
 
         answers = await self.receive_member_messages("ref_values", timeout=60)
@@ -166,22 +172,21 @@ class aggregator(Agent):
         return ref_values
 
     async def update_members_model(self, message_name="", send_message=False, **kwargs) -> None:
-        mes = self._community_message({"update_member_model": kwargs})
-        if send_message:
-            await self.send_to_community(mes)
+        mes = self._community_message({"update_member_model": json_safe(kwargs)})
+        await self.send_to_community(mes)
 
     async def init_members(self, x_0, Surplus, message_name="", send_message=False) -> None:
-        mes = self._community_message({"init_member": {"x_0": x_0, "Surplus": Surplus}})
-        if send_message:
-            await self.send_to_community(mes)
+        mes = self._community_message(
+            {"init_member": {"x_0": json_safe(x_0), "Surplus": json_safe(Surplus)}}
+        )
+        await self.send_to_community(mes)
 
     async def request_member_optimization(self, solver, solver_options, message_name="", send_message=False) -> None:
         mes = self._community_message(
             {"request_member_optimization": {"solver": solver, "solver_options": solver_options}},
             type_="request_member_optimization",
         )
-        if send_message:
-            await self.send_to_community(mes)
+        await self.send_to_community(mes)
 
     async def admm_step(self, member_args, solver, solver_options):
         """One ADMM iteration: update member models, request optimization, collect results.
@@ -202,6 +207,44 @@ class aggregator(Agent):
             results["obj"] += float(result["obj"])
             results["pena"] += float(result["pena"])
         return results["rec"], results["sent"], results["obj"], results["pena"]
+
+    # ------------------------------------------------------------------ #
+    # Orchestration (called by the Listener when generic_info arrives)    #
+    # ------------------------------------------------------------------ #
+
+    async def run_community_optimization(self, generic_info: Dict) -> Dict:
+        """Build the community object and run the ADMM optimization.
+
+        Returns the results dict (JSON-safe) to send back to the observer.
+        """
+        community_params = generic_info.get("community_params", {})
+        n_members = community_params.get("n_members", len(self.members_jid))
+        socios = community_params.get("socios", [])
+
+        # Members are dicts {"socio": [...]} in agent mode (no local models).
+        members = [{"socio": socios[i] if i < len(socios) else [1, 0, 0, 0]} for i in range(n_members)]
+
+        # Build the community object and wire it to this aggregator.
+        commu = community(members, **community_params)
+        commu.agent = self
+        self.community = commu
+
+        # Forward the generic info to the members so they can generate their own
+        # device data locally (date, location, weather, prices, community params).
+        mes = self._community_message(
+            {"generic_info": json_safe(generic_info)},
+            type_="generic_info",
+        )
+        await self.send_to_community(mes)
+
+        # Run the ADMM optimization (skip repair_admm_solution — testing-only).
+        solver = community_params.get("solver", "gurobi")
+        await commu.calc_ref_values(**community_params)
+        await commu.build_model(**community_params)
+        await commu.optimize_admm(solver, **community_params)
+        await commu.aggregate_distributed_information()
+
+        return commu.results
 
     # ------------------------------------------------------------------ #
     # Main behaviour                                                      #
@@ -227,6 +270,13 @@ class aggregator(Agent):
             msg = await self.receive(timeout=1)
             if not msg:
                 return
+
+            # Skip our own messages echoed back by the MUC room: the room
+            # broadcasts every message to all occupants, including the sender
+            # (sender = room@conference.domain/<nickname>, nickname = localpart).
+            if msg.sender is not None and msg.sender.resource == self.agent.jid.localpart:
+                return
+
             body = json_loader(msg.body)
             if not isinstance(body, dict):
                 return
@@ -237,6 +287,33 @@ class aggregator(Agent):
                 member_id = body["register"].get("member_id")
                 if member_id is not None:
                     self.agent.register_member(sender, member_id)
+                return
+
+            # Generic info from the observer (direct message) -> run the optimization
+            if "generic_info" in body:
+                sender = str(msg.sender.bare())
+                self.agent.observer_jid = sender
+                generic_info = body["generic_info"]
+                self.agent.generic_info = generic_info
+                logger.info(f"Aggregator received generic_info from observer {sender}")
+                try:
+                    results = await self.agent.run_community_optimization(generic_info)
+                    # Send results back to the observer
+                    mes = self.agent._new_message(
+                        self.agent.observer_jid,
+                        {"results": json_safe(results)},
+                        type_="optimization_results",
+                    )
+                    await self.send(mes)
+                    logger.info("Aggregator sent optimization results to observer")
+                except Exception as e:
+                    logger.exception(f"Community optimization failed: {e}")
+                    mes = self.agent._new_message(
+                        self.agent.observer_jid,
+                        {"error": str(e)},
+                        type_="optimization_error",
+                    )
+                    await self.send(mes)
                 return
 
             # Other messages are handled by the orchestrator (community_agent)

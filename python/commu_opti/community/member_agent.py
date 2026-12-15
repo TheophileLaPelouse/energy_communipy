@@ -198,8 +198,8 @@ class member :
         
         if not hasattr(m, "rho") : 
             rho = pyo.Param(initialize=1, mutable=True)
-            z_k = pyo.Param(m.member_set, m.member_set, self.time_index, initialize=0, mutable=True)
-            u_k = pyo.Param(m.member_set, m.member_set, self.time_index, initialize=0, mutable=True)
+            z_k = pyo.Param(m.member_set, self.time_index, initialize=0, mutable=True)
+            u_k = pyo.Param(m.member_set, self.time_index, initialize=0, mutable=True)
             z2_k = pyo.Param(m.member_set, self.time_index, initialize=0, mutable=True)
             u2_k = pyo.Param(m.member_set, self.time_index, initialize=0, mutable=True)
         

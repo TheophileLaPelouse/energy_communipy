@@ -72,3 +72,59 @@ def json_loader(json_string: Union[str, Dict, List]) -> JSONValue:
         print(f"Error while loading json string : {json_string}")
         print(e)
         return None
+
+
+def json_safe(value: Any) -> Any:
+    """Convert a value into a JSON-serializable form.
+
+    Handles:
+    - pyo Param/Var objects (extract_values -> dict)
+    - dicts with tuple keys (converted to "i,j" string keys)
+    - sets (converted to lists)
+    - numpy scalars/arrays (converted to float/int/list)
+    """
+    import numpy as np
+
+    # pyo Param/Var: extract values
+    if hasattr(value, "extract_values"):
+        value = value.extract_values()
+
+    if isinstance(value, dict):
+        new = {}
+        for k, v in value.items():
+            # tuple keys -> "i,j" string keys
+            if isinstance(k, tuple):
+                k = ",".join(str(x) for x in k)
+            new[json_safe(k)] = json_safe(v)
+        return new
+    if isinstance(value, (set, frozenset)):
+        return [json_safe(v) for v in value]
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return [json_safe(v) for v in value.tolist()]
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def restore_tuple_keys(value: Any) -> Any:
+    """Convert "i,j" string keys back to (i, j) tuples (recursively)."""
+    if isinstance(value, dict):
+        new = {}
+        for k, v in value.items():
+            if isinstance(k, str) and "," in k:
+                parts = k.split(",")
+                try:
+                    key = tuple(int(p) for p in parts)
+                    if len(key) == 1:
+                        key = key[0]
+                except ValueError:
+                    key = k
+            else:
+                key = k
+            new[key] = restore_tuple_keys(v)
+        return new
+    if isinstance(value, list):
+        return [restore_tuple_keys(v) for v in value]
+    return value

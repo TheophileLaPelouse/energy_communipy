@@ -58,13 +58,10 @@ class community :
                 
         self.ref_values = kwargs.get("ref_values", [1 for k in range(4)])
         
-        calc_ref = kwargs.get("calc_ref", True)
-        if calc_ref :
-            print("Computing reference values")
-            self.calc_ref_values(**kwargs)
-            
-        print("Building community model")
-        self.build_model(**kwargs)
+        # NOTE: __init__ is a pure constructor. The async steps (calc_ref_values,
+        # build_model) are run explicitly by the caller (the aggregator agent).
+        # In the non-agent (local) path, callers use generate_community() which
+        # triggers them via the member constructors / full_optimization.
         
     async def build_model(self, **kwargs) : 
         
@@ -136,7 +133,7 @@ class community :
         # print("Premier passage")
         ref_values = [0, 0, 0, 0]
         
-        ref_member_values = await self.agent.request_ref_values_members(self.members_id, **kwargs, from_community=True)
+        ref_member_values = await self.agent.request_ref_values_members(**kwargs, from_community=True)
         
         for i in self.members_id :
             # print(f"Member {i} ref values : ", self.members[i].ref_values)
@@ -327,7 +324,7 @@ class community :
         tau_decr = kwargs.get("tau_decr", 1)
         
         init_function = kwargs.get("init_function", "random")
-        rec_k, sent_k, z_k, z2_k = self.init_admm(init_function, self.time_set, self.current_members_id, solver=solver, **kwargs)
+        rec_k, sent_k, z_k, z2_k = await self.init_admm(init_function, self.time_set, self.current_members_id, solver=solver, **kwargs)
         
         r_k = 1000000000000
         s_k = 1000000000000
@@ -478,7 +475,7 @@ class community :
             # print("Surplus : ", Surplus)
             print("\niter, r_k, s_k : ", iter, r_k, s_k)
             print("rho : ", rho)
-            self.aggregate_distributed_information()
+            await self.aggregate_distributed_information()
             objs_admm_false = self.results['aggregated_objs'].copy()
             print(f"{objs_admm_false=}")
             if plot_flag :
@@ -488,7 +485,7 @@ class community :
                 
                 if kwargs.get("centralized_optimal") :
                     centralized_objs = kwargs.get("centralized_optimal")["aggregated_objs"]
-                    self.aggregate_distributed_information()
+                    await self.aggregate_distributed_information()
                     objs_admm_false = self.results['aggregated_objs'].copy()
                     # print(f"{objs_admm_false=}")
                     self.repair_admm_solution(solver, **kwargs.get("solver_options", {}))
@@ -861,8 +858,10 @@ class community :
             res = self.results.copy()
         if solving_method_ == "admm" :
             self.optimize_admm(solver, **kwargs)
-            # self.aggregate_distributed_information()
-            self.repair_admm_solution(solver, **kwargs.get("solver_options", {}))
+            # NOTE: repair_admm_solution is skipped — it was created just for
+            # testing and requires local member model objects (not available in
+            # agent mode where members are dicts).
+            self.aggregate_distributed_information()
             res = self.results.copy()
         if solving_method_ == "selves" : 
             self.update_model(custom_active_id=[], custom_independant_id=kwargs.get('custom_active_id'))

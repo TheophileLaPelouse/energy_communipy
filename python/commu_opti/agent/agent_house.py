@@ -1,103 +1,258 @@
+import datetime as dt
 import inspect
 import json
+import logging
 
-from ..community.member_agent import member
-from peak import Agent, JoinCommunity, LeaveCommunity, Message, CyclicBehaviour, OneShotBehaviour
-from random import random
-from asyncio import sleep
-from .utils import json_loader
+from peak import Agent, CyclicBehaviour, JoinCommunity, Message
+from ..community import pyo
+from ..community.member_agent import member as member_model
+from ..commu_builder import define_devices
+from ..generate_device_infos import generate_member_params
+from .utils import json_loader, restore_tuple_keys
 
-priority_list = ["add_to_community", "init_member", "update_member_model", "build_members_model", "request_ref_values_members", "request_member_optimization"]
 
-class member(Agent):
+logger = logging.getLogger(__name__)
+
+# Message types handled by the member agent, in priority order.
+priority_list = [
+    "generic_info",
+    "add_to_community",
+    "build_members_model",
+    "request_ref_values_members",
+    "init_member",
+    "update_member_model",
+    "request_member_optimization",
+    "request_power_information",
+    "request_obj_information",
+]
+
+
+class agent_house(Agent):
+    """Member agent: generates its own device data locally and runs its own
+    Pyomo model, orchestrated by the aggregator through the community (MUC) room.
+
+    The member id is derived from the JID localpart (member_3 -> id 3) so that
+    all agents agree on member ids without any shared state.
+    """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.community_members = []
+        self.community_name = "community"
         self.aggregator_jid = ""
+        self.member_id = 0
+        self.commu = None
         self.member_model = None
-        self.current_message = {}
-    
-    def init_message(self, jid, description="") : 
-        mes = Message(to=jid)
-        self.current_message[description] = mes
-        
-    async def send_message(self, description="", to_community=False) : 
-        if to_community :
-            await self.send_to_community(self.current_message[description])
-        else :
-            await self.send(self.current_message[description])
-        del self.current_message[description]
-        
-    async def receive_message(self, timeout=2) :
-        msg = await self.receive(timeout=timeout)
-        return msg
-    
-    async def parse_message(self, msg) : 
-        sender = msg.sender
-        if sender == self.aggregator_jid : 
-            body = json_loader(msg.body)
-            ordered_list = [key for key in priority_list if key in body] + [key for key in body if key not in priority_list]
-            for key in ordered_list : 
-                value = body[key]
-                if hasattr(self, key) : 
-                    # If the attribute is a coroutine function, await it
-                    if inspect.iscoroutinefunction(getattr(self, key)):
-                        results = await getattr(self, key)(**value)
-                    else:
-                        results = getattr(self, key)(**value)
-                    return results
-    
-    def build_member_object(self, **kwargs) :
-        self.member_model = member(**kwargs)
-    
-    def add_to_community(self, commu, member_id) :
-        self.member_model.add_to_community(commu, member_id)
-    def build_members_model(self, **kwargs) : 
-        self.member_model.build_model(**kwargs)        
-    async def request_ref_values_members(self, **kwargs) :
-        ref_values = self.member_model.calc_ref_values(**kwargs)
-        self.init_message(self.aggregator_jid, "ref_values")
-        self.current_message["ref_values"].body = json.dumps({"ref_values" : ref_values})
-        self.current_message["ref_values"].set_metadata("type", "ref_values")
-        await self.send_message("ref_values")
-    def update_member_model(self, **kwargs) : 
-        self.member_model.update_model_admm(**kwargs)
-    def init_member(self, x_0, Surplus) :
-        self.member_model.init_values(rec_0=x_0, sent_0=Surplus)
-    async def request_member_optimization(self, solver, solver_options) :
+        self.member_params = None
+        self.socio = [1, 0, 0, 0]
+        self.generic_info = None
+        # Price options (eco/enviro/auto/confort) received with the generic info.
+        self.price_options = {}
+        self._behaviour = None
+
+    # ------------------------------------------------------------------ #
+    # Low-level message helpers (delegate to the main behaviour)          #
+    # ------------------------------------------------------------------ #
+
+    async def send(self, msg: Message) -> None:
+        await self._behaviour.send(msg)
+
+    async def receive(self, timeout=None):
+        return await self._behaviour.receive(timeout=timeout)
+
+    async def _send_to_aggregator(self, body, type_):
+        mes = Message(to=self.aggregator_jid)
+        mes.body = json.dumps(body)
+        mes.set_metadata("type", type_)
+        await self._behaviour.send(mes)
+
+    # ------------------------------------------------------------------ #
+    # Message parsing                                                     #
+    # ------------------------------------------------------------------ #
+
+    async def parse_message(self, msg):
+        sender = str(msg.sender.bare()) if msg.sender else ""
+        is_aggregator = sender == self.aggregator_jid
+        is_community = sender == f"{self.community_name}@conference.{self.jid.domain}"
+        if not (is_aggregator or is_community):
+            return None
+
+        body = json_loader(msg.body)
+        if not isinstance(body, dict):
+            return None
+
+        ordered_list = [key for key in priority_list if key in body] + [
+            key for key in body if key not in priority_list
+        ]
+        for key in ordered_list:
+            value = body[key]
+            if hasattr(self, key):
+                attr = getattr(self, key)
+                if inspect.iscoroutinefunction(attr):
+                    return await attr(**value)
+                return attr(**value)
+        return None
+
+    # ------------------------------------------------------------------ #
+    # Handlers (called by parse_message)                                  #
+    # ------------------------------------------------------------------ #
+
+    def generic_info(self, **kwargs):
+        """Receive generic/global info (date, location, weather, prices,
+        community params) and generate this member's own device data locally."""
+        self.generic_info = kwargs
+        community_params = kwargs.get("community_params", {})
+        socios = community_params.get("socios", [])
+        if self.member_id < len(socios):
+            self.socio = socios[self.member_id]
+
+        # The date arrives as an ISO string — parse it back to a datetime.
+        date = kwargs.get("date")
+        if isinstance(date, str):
+            date = dt.datetime.fromisoformat(date)
+
+        # n_members is a community-level parameter; each member generates its
+        # own data with n_members=1.
+        member_params_kwargs = {k: v for k, v in community_params.items() if k != "n_members"}
+        params, date, weather, price_options = generate_member_params(
+            n_members=1,
+            date=date,
+            location=kwargs.get("location"),
+            **member_params_kwargs,
+        )
+        self.member_params = params[0]
+        self.member_params["parameters"]["socio"] = self.socio
+        self.member_params["parameters"]["id_"] = self.member_id
+        # Store the price options so they can be merged into the build kwargs
+        # (eco/enviro/auto/confort) when building the model.
+        self.price_options = kwargs.get("price_options", {}) or price_options
+
+        # Build the model right away: the aggregator triggers calc_ref_values
+        # (request_ref_values_members) BEFORE build_members_model, so the model
+        # must already exist here.
+        self.build_members_model()
+        logger.info(f"Member {self.member_id} generated its device data")
+
+    def add_to_community(self, commu, member_id):
+        self.commu = commu
+        if isinstance(member_id, int):
+            self.member_id = member_id
+        if self.member_model is not None:
+            self.member_model.add_to_community(commu, self.member_id)
+
+    def build_members_model(self, **kwargs):
+        """Build the member Pyomo model from locally generated params."""
+        if self.member_params is None:
+            logger.warning(f"Member {self.member_id} has no params yet (generic_info not received)")
+            return
+        param = self.member_params
+        devices = define_devices(param["devices"], **param["device_options"])
+
+        build_kwargs = {**param["parameters"], **kwargs}
+        build_kwargs["method"] = "centralized"  # do not auto-build in the constructor
+        build_kwargs["id_"] = self.member_id
+        build_kwargs["socio"] = self.socio
+        # Merge the price options (eco/enviro/auto/confort) into the build kwargs.
+        build_kwargs.update(self.price_options)
+
+        self.member_model = member_model(devices=devices, **build_kwargs)
+        if self.commu is not None:
+            self.member_model.add_to_community(self.commu, self.member_id)
+        # Rebuild with the community set so P_sent is not fixed to 0.
+        self.member_model.build_model(**build_kwargs)
+        logger.info(f"Member {self.member_id} built its model")
+
+    async def request_ref_values_members(self, **kwargs):
+        # Safety: the model should already exist (built in generic_info), but
+        # build it if not.
+        if self.member_model is None:
+            self.build_members_model()
+        # Merge the price options into the kwargs so the reference model uses
+        # the community prices (eco/enviro/auto/confort).
+        ref_kwargs = {**kwargs, **self.price_options}
+        self.member_model.calc_ref_values(**ref_kwargs)
+        # calc_ref_values clears the model and restores commu (self.commu =
+        # self.full_commu); rebuild it for the ADMM iterations.
+        self.member_model.build_model(**ref_kwargs)
+        ref_values = self.member_model.ref_values
+        await self._send_to_aggregator(ref_values, "ref_values")
+
+    def init_member(self, x_0, Surplus):
+        # x_0/Surplus arrive as {"i,t": value} (JSON string keys) — restore tuples.
+        x_0 = restore_tuple_keys(x_0)
+        Surplus = restore_tuple_keys(Surplus)
+        rec_0 = {t: x_0[self.member_id, t] for t in self.member_model.time_index}
+        sent_0 = {t: Surplus[self.member_id, t] for t in self.member_model.time_index}
+        self.member_model.init_values(rec_0=rec_0, sent_0=sent_0)
+
+    def update_member_model(self, **kwargs):
+        self.member_model.update_model_admm(custom_active_id=kwargs.get("custom_active_id"))
+        # Convert pyo Params to plain dicts for store_values.
+        admm_kwargs = {}
+        for key in ("rho", "z_k", "u_k", "z2_k", "u2_k"):
+            val = kwargs.get(key)
+            if val is None:
+                continue
+            if hasattr(val, "extract_values"):
+                val = val.extract_values()
+            # z_k/u_k arrive as {"i,t": value} (JSON string keys) — restore tuples.
+            val = restore_tuple_keys(val)
+            admm_kwargs[key] = val
+        if kwargs.get("active_members") is not None:
+            admm_kwargs["active_members"] = kwargs["active_members"]
+        self.member_model.update_params_admm(**admm_kwargs)
+
+    async def request_member_optimization(self, solver, solver_options):
         self.member_model.self_optimize(solver, options=solver_options)
         rec = self.member_model.mod_member.P_rec.extract_values()
         sent = self.member_model.mod_member.P_sent.extract_values()
-        obj = self.member_model.mod_member.obj_expr()
-        pena = self.member_model.mod_member.rho/2*(self.member_model.mod_member.sqr_pena_expr())
-        self.init_message(self.aggregator_jid, "optimization_result")
-        self.current_message["optimization_result"].set_metadata("type", "optimization_result")
-        self.current_message["optimization_result"].body = json.dumps({"rec" : rec, "sent" : sent, "obj" : obj, "pena" : pena})
-        await self.send_message("optimization_result")
+        obj = pyo.value(self.member_model.mod_member.obj_expr)
+        pena = pyo.value(
+            self.member_model.mod_member.rho / 2 * self.member_model.mod_member.sqr_pena_expr
+        )
+        await self._send_to_aggregator(
+            {"rec": rec, "sent": sent, "obj": obj, "pena": pena}, "optimization_result"
+        )
+
+    async def request_power_information(self, privacy=0, from_memory=False):
+        powers = self.member_model.send_power_information(privacy=privacy, from_memory=from_memory)
+        await self._send_to_aggregator(powers, "power_information")
+
+    async def request_obj_information(self, from_memory=False):
+        objs = self.member_model.send_obj_information(from_memory=from_memory)
+        await self._send_to_aggregator(objs, "obj_information")
+
+    # ------------------------------------------------------------------ #
+    # Main behaviour                                                      #
+    # ------------------------------------------------------------------ #
 
     class MemberBehaviour(CyclicBehaviour):
-
         async def on_start(self):
-            await sleep(1)
+            self.agent._behaviour = self
+            self.agent.aggregator_jid = f"aggregator@{self.agent.jid.domain}"
             await self.wait_for(
                 JoinCommunity(
-                    "group1",
-                    f"conference.{self.agent.jid.domain}"
+                    self.agent.community_name,
+                    f"conference.{self.agent.jid.domain}",
                 )
             )
-            
+            # Register to the aggregator (direct message).
+            mes = Message(to=self.agent.aggregator_jid)
+            mes.body = json.dumps({"register": {"member_id": self.agent.member_id}})
+            await self.send(mes)
+            logger.info(f"Member {self.agent.member_id} joined community and registered")
 
         async def run(self):
-
-            
-                
+            msg = await self.receive(timeout=1)
+            if not msg:
                 return
-            
-    class MemberOptimization(OneShotBehaviour):
-            
-        async def run(self):
-            return
+            await self.agent.parse_message(msg)
 
     async def setup(self):
+        # Derive the member id from the JID localpart: member_3 -> 3
+        localpart = self.jid.localpart
+        if localpart.startswith("member_"):
+            try:
+                self.member_id = int(localpart.split("_")[1])
+            except ValueError:
+                logger.warning(f"Could not parse member id from localpart {localpart}")
         self.add_behaviour(self.MemberBehaviour())
