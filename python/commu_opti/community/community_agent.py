@@ -135,21 +135,24 @@ class community :
         
         ref_member_values = await self.agent.request_ref_values_members(**kwargs, from_community=True)
         
-        for i in self.members_id :
-            # print(f"Member {i} ref values : ", self.members[i].ref_values)
-            for k in range(4) : ref_values[k] += ref_member_values[i][k]
-            
-        self.ref_values = ref_values
-        for k in range(len(self.ref_values)) :
+        ref_values = [0, 0, 0, 0]
+        for member_id, values in ref_member_values.items():
+            for k in range(4):
+                ref_values[k] += values[k]
+                
+        warnings = []
+        infos = []
+        for k in range(4) : 
+            # ref_values[k] /= len(ref_member_values)
             if self.ref_values[k] == 0 and k != 3 : 
-                print("WARNING : REF VALUE IS 0, PROBLEM IN NORMALIZATION, REF VALUES : ", self.ref_values)
+                warnings.append(f"WARNING : REF VALUE IS 0, PROBLEM IN NORMALIZATION, REF VALUES : {self.ref_values}")
                 self.ref_values = [1 for val in self.ref_values]
-                print("REF VALUES SET TO 1")
-                break
-            if self.ref_values[k] == 0 and k == 3 : 
-                self.ref_values[k] = 1 # Confort is not studied in this case 
-        
-        return 
+                infos.append(f"INFO : REF VALUES SET TO 1")
+            elif ref_values[k] == 0 :
+                ref_values[k] = 1
+        self.ref_values = ref_values
+            
+        return warnings, infos
     
     # def create_agent(self) : 
     #     # Create just the agent for the community and link the members
@@ -256,7 +259,7 @@ class community :
         
         if hasattr(self.mod, "sqr_pena_expr") :
             del self.mod.sqr_pena_expr
-        self.mod.sqr_pena_expr1 = pyo.Expression(expr=sum((rec_k_1[i, t] - self.rec_repr[i, t]+ self.U_rec[i, t])**2*self.mod.active_members[i]*self.mod.active_members[j]  
+        self.mod.sqr_pena_expr1 = pyo.Expression(expr=sum((rec_k_1[i, t] - self.rec_repr[i, t]+ self.U_rec[i, t])**2*self.mod.active_members[i]  
                                                     for t in self.time_set 
                                                     for i in self.mod.member_set)
                                                  )

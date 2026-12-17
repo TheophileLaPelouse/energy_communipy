@@ -78,8 +78,7 @@ class observer(Agent):
             horizon=horizon,
             date=date,
             location=location,
-        )
-
+        ) # Un peut overkill
         socios = [param["parameters"]["socio"] for param in params]
 
         community_params = {
@@ -137,6 +136,7 @@ class observer(Agent):
             self.agent._behaviour = self
             self.agent.aggregator_jid = f"aggregator@{self.agent.jid.domain}"
             # Wait a bit for the aggregator to be ready.
+            print("BONJOUR2")
             await asyncio.sleep(2)
             generic_info = self.agent.build_generic_info()
             self.agent.generic_info = generic_info
@@ -165,4 +165,5 @@ class observer(Agent):
                 await self.agent.stop()
 
     async def setup(self):
+        print("BONJOUR")
         self.add_behaviour(self.ObserverBehaviour())

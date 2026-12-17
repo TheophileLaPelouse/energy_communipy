@@ -15,7 +15,7 @@ defaults:
     domain: localhost
     resource: main
     ssl: false
-    log_level: info
+    log_level: debug
     log_folder: logs
     log_file_mode: a
     debug_mode: false
@@ -28,7 +28,7 @@ agents:
         file: aggregator.py
     member_0:
         file: agent_house.py
-    member_1:
-        file: agent_house.py
-    member_2:
-        file: agent_house.py
+    # member_1:
+    #     file: agent_house.py
+    # member_2:
+    #     file: agent_house.py

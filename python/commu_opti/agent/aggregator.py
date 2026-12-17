@@ -11,12 +11,12 @@ from typing import Any, Dict, List, Optional
 # so `commu_opti` is importable regardless of how the file is loaded.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from peak import Agent, CyclicBehaviour, JoinCommunity, Message
+from peak import Agent, CyclicBehaviour, JoinCommunity, Message, getLogger
 from commu_opti.community.community_agent import community
 from commu_opti.agent.utils import json_loader, json_safe
 
 
-logger = logging.getLogger(__name__)
+logger = getLogger(__name__)
 
 
 class aggregator(Agent):
@@ -72,7 +72,7 @@ class aggregator(Agent):
     # ------------------------------------------------------------------ #
 
     def _new_message(self, to: str, body: Dict, type_: Optional[str] = None) -> Message:
-        mes = Message(to=to)
+        mes = Message(to=to, sender=self.jid)
         mes.body = json.dumps(body)
         if type_ is not None:
             mes.set_metadata("type", type_)
@@ -81,6 +81,18 @@ class aggregator(Agent):
     def _community_message(self, body: Dict, type_: Optional[str] = None) -> Message:
         return self._new_message(self.community_jid, body, type_)
 
+    # ------------------------------------------------------------------ #
+    # logger thing                                                 #
+    # ------------------------------------------------------------------ #
+    
+    def _log(self, infos, warnings, errors) :
+        for info in infos : 
+            logger.info(info)
+        for warning in warnings : 
+            logger.warning(warning)
+        for error in errors : 
+            logger.error(error)
+    
     # ------------------------------------------------------------------ #
     # Member registration                                                 #
     # ------------------------------------------------------------------ #
@@ -100,8 +112,8 @@ class aggregator(Agent):
         """
         if msg.sender is None:
             return ""
-        if msg.sender.resource:
-            return msg.sender.resource
+        # if msg.sender.resource:
+        #     return msg.sender.resource
         return str(msg.sender.bare())
 
     # ------------------------------------------------------------------ #
@@ -123,8 +135,9 @@ class aggregator(Agent):
             key = self._sender_key(msg)
             member_id = self.members_jid.get(key)
             if member_id is None:
-                logger.warning(f"Message from unknown member: {key}")
+                logger.warning(f"Message from unknown member: {key}, possible keys: {list(self.members_jid.keys())}")
                 continue
+            logger.debug(f"Message from member: {key}")
             messages[member_id] = msg.body
         return messages
 
@@ -172,11 +185,12 @@ class aggregator(Agent):
         await self.send_to_community(mes)
 
         answers = await self.receive_member_messages("ref_values", timeout=60)
-
-        ref_values = [[0, 0, 0, 0] for _ in range(len(self.members_jid))]
+        logger.debug(f"Aggregator received reference values from members: {answers}")
+        member_ref_values = {}
         for member_id, body in answers.items():
-            ref_values[member_id] = json_loader(body)
-        return ref_values
+            member_ref_values[member_id] = json_loader(body)
+        return member_ref_values
+        
 
     async def update_members_model(self, message_name="", send_message=False, **kwargs) -> None:
         mes = self._community_message({"update_member_model": json_safe(kwargs)})
@@ -239,16 +253,23 @@ class aggregator(Agent):
         # Forward the generic info to the members so they can generate their own
         # device data locally (date, location, weather, prices, community params).
         mes = self._community_message(
-            {"generic_info": json_safe(generic_info)},
+            {"generate_data": json_safe(generic_info)},
             type_="generic_info",
         )
         await self.send_to_community(mes)
 
         # Run the ADMM optimization (skip repair_admm_solution — testing-only).
-        solver = community_params.get("solver", "gurobi")
-        await commu.calc_ref_values(**community_params)
+        warnings, infos = await commu.calc_ref_values(**community_params)
+        self._log(infos, warnings, [])
+        # Send the computed reference values to the members so they can normalize their objectives.
+        mes = self._community_message({"ref_values": json_safe(commu.ref_values)}, type_="ref_values")
+        await self.send_to_community(mes)
+        logger.info("ref values sent to members")
+        
         await commu.build_model(**community_params)
-        await commu.optimize_admm(solver, **community_params)
+        
+        await commu.optimize_admm(**community_params)
+        
         await commu.aggregate_distributed_information()
 
         return commu.results
@@ -275,9 +296,8 @@ class aggregator(Agent):
 
         async def run(self):
             msg = await self.receive(timeout=1)
-            if not msg:
+            if not msg or not msg.body:
                 return
-
             # Skip our own messages echoed back by the MUC room: the room
             # broadcasts every message to all occupants, including the sender
             # (sender = room@conference.domain/<nickname>, nickname = localpart).
@@ -325,7 +345,7 @@ class aggregator(Agent):
 
             # Other messages are handled by the orchestrator (community_agent)
             # via the agent methods; nothing to do here for now.
-            logger.debug(f"Aggregator received message: {body}")
+            logger.info(f"Aggregator received message: {body}")
 
     async def setup(self):
         self.add_behaviour(self.Listener())

@@ -10,7 +10,7 @@ import sys
 # so `commu_opti` is importable regardless of how the file is loaded.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from peak import Agent, CyclicBehaviour, JoinCommunity, Message
+from peak import Agent, CyclicBehaviour, JoinCommunity, Message, getLogger
 from commu_opti.community import pyo
 from commu_opti.community.member_agent import member as member_model
 from commu_opti.commu_builder import define_devices
@@ -18,7 +18,7 @@ from commu_opti.generate_device_infos import generate_member_params
 from commu_opti.agent.utils import json_loader, restore_tuple_keys
 
 
-logger = logging.getLogger(__name__)
+logger = getLogger(__name__)
 
 # Message types handled by the member agent, in priority order.
 priority_list = [
@@ -46,7 +46,7 @@ class agent_house(Agent):
         super().__init__(*args, **kwargs)
         self.community_name = "community"
         self.aggregator_jid = ""
-        self.member_id = 0
+        self.member_id = 0 # Later should be the aggregator that gives id, otherwise it does not make sense
         self.commu = None
         self.member_model = None
         self.member_params = None
@@ -82,18 +82,19 @@ class agent_house(Agent):
         is_community = sender == f"{self.community_name}@conference.{self.jid.domain}"
         if not (is_aggregator or is_community):
             return None
-
+        logger.debug(f"Member {self.member_id} received message from {sender}: {msg.body}")
         body = json_loader(msg.body)
         if not isinstance(body, dict):
             return None
-
+        logger.debug(f"Json_loaded body: {body}")
         ordered_list = [key for key in priority_list if key in body] + [
             key for key in body if key not in priority_list
         ]
         for key in ordered_list:
             value = body[key]
             if hasattr(self, key):
-                attr = getattr(self, key)
+                logger.debug(f"{key=}, {value=}")
+                attr = getattr(self, str(key))
                 if inspect.iscoroutinefunction(attr):
                     return await attr(**value)
                 return attr(**value)
@@ -103,7 +104,7 @@ class agent_house(Agent):
     # Handlers (called by parse_message)                                  #
     # ------------------------------------------------------------------ #
 
-    def generic_info(self, **kwargs):
+    def generate_data(self, **kwargs):
         """Receive generic/global info (date, location, weather, prices,
         community params) and generate this member's own device data locally."""
         self.generic_info = kwargs
@@ -145,7 +146,7 @@ class agent_house(Agent):
             self.member_id = member_id
         if self.member_model is not None:
             self.member_model.add_to_community(commu, self.member_id)
-
+    
     def build_members_model(self, **kwargs):
         """Build the member Pyomo model from locally generated params."""
         if self.member_params is None:
@@ -179,9 +180,29 @@ class agent_house(Agent):
         self.member_model.calc_ref_values(**ref_kwargs)
         # calc_ref_values clears the model and restores commu (self.commu =
         # self.full_commu); rebuild it for the ADMM iterations.
-        self.member_model.build_model(**ref_kwargs)
+        logger.info(f"Member {self.member_id} calculated reference values, {self.member_model.ref_values=}")
         ref_values = self.member_model.ref_values
+        # Make an aggregated references for avoiding 0 values and having the same reference as centralized model
         await self._send_to_aggregator(ref_values, "ref_values")
+        logger.debug(f"Member {self.member_id} sent reference values to aggregator: {ref_values}")
+        new_ref_values = None
+        while True:
+            # Wait for the aggregator to send new reference values (if any).
+            agg_answer = await self.receive(timeout=1)
+            if agg_answer is None:
+                continue
+            body = json_loader(agg_answer.body)
+            if isinstance(body, dict) and body.get("ref_values") : 
+                new_ref_values = body["ref_values"]
+                logger.info(f"Member {self.member_id} received new reference values from aggregator: {new_ref_values}")
+                self.member_model.ref_values = new_ref_values
+                break
+        if new_ref_values is not None:
+            logger.debug(f"Member {self.member_id} updating reference values: {new_ref_values}")
+            self.member_model.ref_values = new_ref_values
+        self.member_model.build_model(**ref_kwargs)
+        
+        
 
     def init_member(self, x_0, Surplus):
         # x_0/Surplus arrive as {"i,t": value} (JSON string keys) — restore tuples.
@@ -242,15 +263,16 @@ class agent_house(Agent):
                     f"conference.{self.agent.jid.domain}",
                 )
             )
+            logger.info(f"Member {self.agent.member_id} joined community")
             # Register to the aggregator (direct message).
             mes = Message(to=self.agent.aggregator_jid)
             mes.body = json.dumps({"register": {"member_id": self.agent.member_id}})
             await self.send(mes)
-            logger.info(f"Member {self.agent.member_id} joined community and registered")
+            logger.info(f"Member {self.agent.member_id} registered")
 
         async def run(self):
             msg = await self.receive(timeout=1)
-            if not msg:
+            if not msg or not msg.body:
                 return
             await self.agent.parse_message(msg)
 

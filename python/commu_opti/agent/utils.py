@@ -1,5 +1,7 @@
 import json
 from typing import Any, Dict, List, Union
+import numpy as np
+
 
 JSONValue = Union[Dict[str, "JSONValue"], List["JSONValue"], str, int, float, bool, None]
 
@@ -83,7 +85,7 @@ def json_safe(value: Any) -> Any:
     - sets (converted to lists)
     - numpy scalars/arrays (converted to float/int/list)
     """
-    import numpy as np
+    
 
     # pyo Param/Var: extract values
     if hasattr(value, "extract_values"):
@@ -128,3 +130,7 @@ def restore_tuple_keys(value: Any) -> Any:
     if isinstance(value, list):
         return [restore_tuple_keys(v) for v in value]
     return value
+
+if __name__ == '__main__' : 
+    js = '{"register": {"member_id": 0}}'
+    print(json_loader(js))
